@@ -1,11 +1,17 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { MapContainer, TileLayer, Marker, Popup, useMapEvents, GeoJSON, WMSTileLayer } from 'react-leaflet';
+import { MapContainer, TileLayer, Marker, Popup, useMapEvents, GeoJSON, WMSTileLayer, Circle } from 'react-leaflet';
 import L from 'leaflet';
 import { PanelLeftOpen, PanelRightOpen, Eye } from 'lucide-react';
 import type { MarkerEvent } from '../types';
 import { fetchMunicipality, geocodeMunicipality } from '../utils/reverseGeocode';
 import { getIbgeDataByMunicipalityName, getMunicipalityUf } from '../utils/ibge';
 import { getEventColor } from '../utils/eventColors';
+import {
+  fetchAllInmetAlerts,
+  RISK_LEVEL_STYLES,
+  type InmetAlert,
+  type MunicipalityClimateReport
+} from '../utils/climateAlerts';
 
 // Fix for leaflet internal icon missing issues in some environments
 import icon from 'leaflet/dist/images/marker-icon.png';
@@ -61,6 +67,9 @@ interface MapAreaProps {
   showMeso: boolean;
   baciaHeatmap: string;
   activeBacias: string[];
+  showCbhPardoSubbacias?: boolean;
+  showCbhPardoCorregos?: boolean;
+  activeCbhPardoSubbacias?: string[];
   onEditMarker?: (marker: MarkerEvent) => void;
   onDeleteMarker?: (id: string) => void;
   lockedCityPath?: string | null;
@@ -71,6 +80,9 @@ interface MapAreaProps {
   selectedEventType?: string;
   onSelectEventType?: (eventType: string) => void;
   locateRequest?: { query: string; timestamp: number } | null;
+  showClimateHeatmap?: boolean;
+  climateReport?: MunicipalityClimateReport | null;
+  onCloseClimateHeatmap?: () => void;
 }
 
 const MapLocator: React.FC<{
@@ -79,35 +91,40 @@ const MapLocator: React.FC<{
 }> = ({ locateRequest, onLocated }) => {
   const map = useMapEvents({});
   const onLocatedRef = useRef(onLocated);
-  const lastTimestampRef = useRef<number | null>(null);
+  const mapRef = useRef(map);
 
   useEffect(() => {
     onLocatedRef.current = onLocated;
   }, [onLocated]);
 
   useEffect(() => {
-    if (!locateRequest || !locateRequest.query.trim()) return;
-    if (lastTimestampRef.current === locateRequest.timestamp) return;
-    lastTimestampRef.current = locateRequest.timestamp;
+    mapRef.current = map;
+  }, [map]);
 
-    let active = true;
+  useEffect(() => {
+    if (!locateRequest || !locateRequest.query.trim()) return;
+
+    let cancelled = false;
 
     const locate = async () => {
       const query = locateRequest.query.trim();
       try {
-        // 1. Buscar município oficial no IBGE e desenhar sua malha territorial
+        // 1. Buscar município oficial no IBGE
         const ibgeMuni = await getIbgeDataByMunicipalityName(query);
-        if (ibgeMuni && active) {
+        if (ibgeMuni && !cancelled) {
+          // Seleciona imediatamente para carregar os dados do IBGE em "Informações do Local"
+          onLocatedRef.current(ibgeMuni.nome);
+
           try {
             const geoRes = await fetch(`https://servicodados.ibge.gov.br/api/v3/malhas/municipios/${ibgeMuni.id}?formato=application/vnd.geo+json`);
             if (geoRes.ok) {
               const geoJson = await geoRes.json();
-              if (active && geoJson) {
+              if (!cancelled && geoJson) {
+                onLocatedRef.current(ibgeMuni.nome, geoJson);
                 const layer = L.geoJSON(geoJson);
                 const bounds = layer.getBounds();
                 if (bounds.isValid()) {
-                  map.fitBounds(bounds, { padding: [30, 30], maxZoom: 13 });
-                  onLocatedRef.current(ibgeMuni.nome, geoJson);
+                  mapRef.current.fitBounds(bounds, { padding: [30, 30], maxZoom: 13 });
                   return;
                 }
               }
@@ -116,38 +133,70 @@ const MapLocator: React.FC<{
             console.warn('Falha ao carregar malha do IBGE para localização:', geoErr);
           }
 
-          // Se encontrou no IBGE mas falhou malha, tenta geocodificar para centralizar
+          // Fallback se a malha falhou: centraliza via geocodificação mantendo os dados do IBGE selecionados
           const ufName = getMunicipalityUf(ibgeMuni)?.nome || '';
           const coords = await geocodeMunicipality(`${ibgeMuni.nome}${ufName ? `, ${ufName}` : ''}, Brasil`);
-          if (active && coords) {
-            map.flyTo([coords.lat, coords.lng], 12);
-            onLocatedRef.current(ibgeMuni.nome);
-            return;
+          if (!cancelled && coords) {
+            mapRef.current.flyTo([coords.lat, coords.lng], 12);
           }
+          return;
         }
 
         // 2. Fallback para geocodificação direta (Photon / Nominatim)
         const coords = await geocodeMunicipality(`${query}, Brasil`);
-        if (active && coords) {
-          map.flyTo([coords.lat, coords.lng], 12);
+        if (!cancelled && coords) {
+          mapRef.current.flyTo([coords.lat, coords.lng], 12);
           onLocatedRef.current(query.split('-')[0].trim());
           return;
         }
 
-        if (active) {
+        if (!cancelled) {
           alert(`Município "${query}" não encontrado. Verifique o nome digitado.`);
         }
       } catch (err) {
         console.error('Erro ao localizar município:', err);
-        if (active) {
+        if (!cancelled) {
           alert('Não foi possível localizar o município no momento.');
         }
       }
     };
 
     locate();
-    return () => { active = false; };
-  }, [locateRequest, map]);
+    return () => { cancelled = true; };
+  }, [locateRequest]);
+
+  return null;
+};
+
+const MapSubbaciaFocuser: React.FC<{
+  activeSubbacias: string[];
+  subbaciasGeoJson: any;
+}> = ({ activeSubbacias, subbaciasGeoJson }) => {
+  const map = useMapEvents({});
+  const prevCountRef = useRef(activeSubbacias.length);
+
+  useEffect(() => {
+    if (!subbaciasGeoJson || activeSubbacias.length === 0) {
+      prevCountRef.current = activeSubbacias.length;
+      return;
+    }
+
+    // Só ajusta o zoom quando o usuário adiciona uma nova sub-bacia ao filtro
+    if (activeSubbacias.length > prevCountRef.current) {
+      const lastAdded = activeSubbacias[activeSubbacias.length - 1];
+      const matchingFeatures = (subbaciasGeoJson.features || []).filter(
+        (f: any) => f.properties?.subbacia === lastAdded
+      );
+      if (matchingFeatures.length > 0) {
+        const layer = L.geoJSON({ type: 'FeatureCollection', features: matchingFeatures } as any);
+        const bounds = layer.getBounds();
+        if (bounds.isValid()) {
+          map.fitBounds(bounds, { padding: [40, 40], maxZoom: 14 });
+        }
+      }
+    }
+    prevCountRef.current = activeSubbacias.length;
+  }, [activeSubbacias, subbaciasGeoJson, map]);
 
   return null;
 };
@@ -272,9 +321,12 @@ const MapLocker: React.FC<{ lockedPath: string, onFound: (name: string, geojson:
 export const MapArea: React.FC<MapAreaProps> = ({
   markers, availableTypes, onMapClick, showUgrhi4, isInsertMode,
   selectedMunicipality, setSelectedMunicipality,
-  mapLayer, showBiomas, showVegetation, showBaciasIbge, showMeso, baciaHeatmap, activeBacias, onEditMarker, onDeleteMarker, lockedCityPath,
+  mapLayer, showBiomas, showVegetation, showBaciasIbge, showMeso, baciaHeatmap, activeBacias,
+  showCbhPardoSubbacias = false, showCbhPardoCorregos = false, activeCbhPardoSubbacias = [],
+  onEditMarker, onDeleteMarker, lockedCityPath,
   showLeftSidebar = true, onShowLeftSidebar, showRightSidebar = true, onShowRightSidebar,
-  selectedEventType = '', onSelectEventType, locateRequest
+  selectedEventType = '', onSelectEventType, locateRequest,
+  showClimateHeatmap = false, climateReport = null, onCloseClimateHeatmap
 }) => {
   // Centro aproximado da Bacia do Pardo (UGRHI-4), perto de Ribeirão Preto
   const defaultCenter: [number, number] = [-21.1, -47.8];
@@ -299,6 +351,15 @@ export const MapArea: React.FC<MapAreaProps> = ({
   const [ugrhiGeoJson, setUgrhiGeoJson] = useState<any>(null);
   const [baciasIbgeGeoJson, setBaciasIbgeGeoJson] = useState<any>(null);
   const [mesoGeoJson, setMesoGeoJson] = useState<any>(null);
+  const [cbhPardoSubbaciasGeoJson, setCbhPardoSubbaciasGeoJson] = useState<any>(null);
+  const [cbhPardoCorregosGeoJson, setCbhPardoCorregosGeoJson] = useState<any>(null);
+  const [inmetAlerts, setInmetAlerts] = useState<InmetAlert[]>([]);
+
+  useEffect(() => {
+    if (showClimateHeatmap) {
+      fetchAllInmetAlerts().then(setInmetAlerts);
+    }
+  }, [showClimateHeatmap]);
 
   const formatAddressDisplay = (marker: MarkerEvent) => {
     const parts: string[] = [];
@@ -342,6 +403,24 @@ export const MapArea: React.FC<MapAreaProps> = ({
         .catch(err => console.error('Erro ao carregar Mesorregiões:', err));
     }
   }, [showMeso, mesoGeoJson]);
+
+  useEffect(() => {
+    if ((showCbhPardoSubbacias || activeCbhPardoSubbacias.length > 0) && !cbhPardoSubbaciasGeoJson) {
+      fetch('/cbh_pardo_subbacias.geojson')
+        .then(res => res.json())
+        .then(data => setCbhPardoSubbaciasGeoJson(data))
+        .catch(err => console.error('Erro ao carregar sub-bacias do CBH-Pardo:', err));
+    }
+  }, [showCbhPardoSubbacias, activeCbhPardoSubbacias, cbhPardoSubbaciasGeoJson]);
+
+  useEffect(() => {
+    if ((showCbhPardoCorregos || activeCbhPardoSubbacias.length > 0) && !cbhPardoCorregosGeoJson) {
+      fetch('/cbh_pardo_corregos.geojson')
+        .then(res => res.json())
+        .then(data => setCbhPardoCorregosGeoJson(data))
+        .catch(err => console.error('Erro ao carregar córregos do CBH-Pardo:', err));
+    }
+  }, [showCbhPardoCorregos, activeCbhPardoSubbacias, cbhPardoCorregosGeoJson]);
 
   useEffect(() => {
     let active = true;
@@ -453,6 +532,10 @@ export const MapArea: React.FC<MapAreaProps> = ({
               }));
             }
           }}
+        />
+        <MapSubbaciaFocuser
+          activeSubbacias={activeCbhPardoSubbacias}
+          subbaciasGeoJson={cbhPardoSubbaciasGeoJson}
         />
         {mapLayer === 'osm' ? (
           <TileLayer
@@ -566,18 +649,122 @@ export const MapArea: React.FC<MapAreaProps> = ({
 
         {selectedMunicipality && boundaries[selectedMunicipality] && (
           <GeoJSON
-            key={`boundary-${selectedMunicipality}`}
+            key={`boundary-${selectedMunicipality}-${showClimateHeatmap ? (climateReport?.highestLevel || 'normal') : 'std'}`}
             data={boundaries[selectedMunicipality]}
             interactive={false}
-            style={{
-              color: 'var(--primary-color)',
-              weight: 2,
-              opacity: 0.6,
-              fillColor: 'var(--primary-color)',
-              fillOpacity: 0.1
-            }}
+            style={
+              showClimateHeatmap && climateReport && climateReport.municipalityName === selectedMunicipality
+                ? {
+                    color: RISK_LEVEL_STYLES[climateReport.highestLevel].mapStroke,
+                    weight: 3,
+                    opacity: 0.9,
+                    fillColor: RISK_LEVEL_STYLES[climateReport.highestLevel].mapFill,
+                    fillOpacity: 0.28
+                  }
+                : {
+                    color: '#2563eb',
+                    weight: 2.5,
+                    opacity: 0.75,
+                    fillColor: '#3b82f6',
+                    fillOpacity: 0.12
+                  }
+            }
           />
         )}
+
+        {/* Camada Oficial de Alertas INMET (Polígonos Amarelo / Laranja / Vermelho) */}
+        {showClimateHeatmap && inmetAlerts.map((alert) => {
+          if (!alert.poligonoGeoJson) return null;
+          const st = RISK_LEVEL_STYLES[alert.level];
+          return (
+            <GeoJSON
+              key={`inmet-alert-${alert.id}`}
+              data={alert.poligonoGeoJson}
+              style={{
+                color: st.mapStroke,
+                weight: 2,
+                opacity: 0.9,
+                fillColor: st.mapFill,
+                fillOpacity: 0.25
+              }}
+              onEachFeature={(_feature, layer) => {
+                const riscosHtml = alert.riscos.length > 0
+                  ? `<p style="margin: 4px 0 0 0; font-size: 12px;"><strong>Riscos:</strong> ${alert.riscos[0]}</p>`
+                  : '';
+                layer.bindPopup(`
+                  <div style="font-family: Inter, sans-serif; font-size: 13px; line-height: 1.45; max-width: 260px;">
+                    <div style="display:flex; align-items:center; gap:6px; margin-bottom:4px;">
+                      <span style="width:12px; height:12px; border-radius:3px; background:${st.mapFill}; border:1px solid ${st.mapStroke}; display:inline-block;"></span>
+                      <strong style="color:#0f172a; font-size:14px;">${alert.descricao}</strong>
+                    </div>
+                    <p style="margin:0;"><strong>Severidade (INMET):</strong> ${alert.severidade}${alert.isFuturo ? ' (Previsto)' : ''}</p>
+                    <p style="margin:2px 0 0 0;"><strong>Vigência:</strong> ${alert.inicio} até ${alert.fim}</p>
+                    <p style="margin:2px 0 0 0;"><strong>Estados:</strong> ${alert.estados || 'N/A'}</p>
+                    ${riscosHtml}
+                  </div>
+                `);
+              }}
+            />
+          );
+        })}
+
+        {/* Mapa de Calor Climático & Pontos de Severidade no Município Selecionado */}
+        {showClimateHeatmap && climateReport && climateReport.lat !== null && climateReport.lng !== null && climateReport.highestLevel !== 'normal' && (
+          <>
+            <Circle
+              center={[climateReport.lat, climateReport.lng]}
+              radius={14000}
+              interactive={false}
+              pathOptions={{
+                color: 'transparent',
+                fillColor: RISK_LEVEL_STYLES[climateReport.highestLevel].mapFill,
+                fillOpacity: 0.14
+              }}
+            />
+            <Circle
+              center={[climateReport.lat, climateReport.lng]}
+              radius={8500}
+              interactive={false}
+              pathOptions={{
+                color: 'transparent',
+                fillColor: RISK_LEVEL_STYLES[climateReport.highestLevel].mapFill,
+                fillOpacity: 0.22
+              }}
+            />
+            <Circle
+              center={[climateReport.lat, climateReport.lng]}
+              radius={4000}
+              interactive={false}
+              pathOptions={{
+                color: RISK_LEVEL_STYLES[climateReport.highestLevel].mapStroke,
+                weight: 1,
+                fillColor: RISK_LEVEL_STYLES[climateReport.highestLevel].mapFill,
+                fillOpacity: 0.32
+              }}
+            />
+          </>
+        )}
+
+        {showClimateHeatmap && markers.map((m) => {
+          const sevColor = m.severity === 'Alta' ? '#ef4444' : m.severity === 'Média' ? '#f97316' : '#facc15';
+          const sevRadius = m.severity === 'Alta' ? 2800 : m.severity === 'Média' ? 2000 : 1400;
+          return (
+            <React.Fragment key={`heat-event-${m.id}`}>
+              <Circle
+                center={[m.lat, m.lng]}
+                radius={sevRadius}
+                interactive={false}
+                pathOptions={{ color: 'transparent', fillColor: sevColor, fillOpacity: 0.18 }}
+              />
+              <Circle
+                center={[m.lat, m.lng]}
+                radius={sevRadius * 0.45}
+                interactive={false}
+                pathOptions={{ color: 'transparent', fillColor: sevColor, fillOpacity: 0.35 }}
+              />
+            </React.Fragment>
+          );
+        })}
 
         {showUgrhi4 && ugrhiGeoJson && (
           <GeoJSON
@@ -643,6 +830,81 @@ export const MapArea: React.FC<MapAreaProps> = ({
               opacity: 0.8,
               fillColor: '#22c55e',
               fillOpacity: 0.1
+            }}
+          />
+        )}
+
+        {(showCbhPardoSubbacias || activeCbhPardoSubbacias.length > 0) && cbhPardoSubbaciasGeoJson && (
+          <GeoJSON
+            key={`cbh-pardo-subbacias-${showCbhPardoSubbacias}-${activeCbhPardoSubbacias.join('|')}`}
+            data={{
+              ...cbhPardoSubbaciasGeoJson,
+              features: activeCbhPardoSubbacias.length > 0
+                ? cbhPardoSubbaciasGeoJson.features.filter((f: any) =>
+                    activeCbhPardoSubbacias.includes(f.properties?.subbacia)
+                  )
+                : cbhPardoSubbaciasGeoJson.features
+            }}
+            onEachFeature={(feature, layer) => {
+              if (feature.properties) {
+                const p = feature.properties;
+                layer.bindPopup(`
+                  <div style="font-family: Inter, sans-serif; font-size: 13px; line-height: 1.5;">
+                    <h3 style="margin: 0 0 6px 0; color: #0e7490; font-size: 15px;">${p.subbacia || 'Sub-bacia CBH-Pardo'}</h3>
+                    <p style="margin: 0;"><strong>Curso d'água:</strong> ${p.curso_principal || 'N/A'}</p>
+                    <p style="margin: 0;"><strong>Ottobacia:</strong> ${p.cobacia || 'N/A'}</p>
+                    <p style="margin: 0;"><strong>Área de Drenagem:</strong> ${p.area_km2 ? p.area_km2.toLocaleString('pt-BR') : 'N/A'} km²</p>
+                    <p style="margin: 0;"><strong>Municípios:</strong> ${Array.isArray(p.municipios) && p.municipios.length > 0 ? p.municipios.join(', ') : 'N/A'}</p>
+                    <p style="margin: 0;"><strong>Domínio:</strong> ${p.dominio || 'Estadual'}</p>
+                    <p style="margin: 4px 0 0 0; font-size: 11px; color: #64748b;">UGRHI-04 • CBH-Pardo (BHO 5K ANA/INDE)</p>
+                  </div>
+                `);
+              }
+            }}
+            style={{
+              color: '#0e7490',
+              weight: activeCbhPardoSubbacias.length > 0 ? 2.5 : 1.2,
+              opacity: 0.85,
+              fillColor: '#06b6d4',
+              fillOpacity: activeCbhPardoSubbacias.length > 0 ? 0.25 : 0.12
+            }}
+          />
+        )}
+
+        {(showCbhPardoCorregos || activeCbhPardoSubbacias.length > 0) && cbhPardoCorregosGeoJson && (
+          <GeoJSON
+            key={`cbh-pardo-corregos-${showCbhPardoCorregos}-${activeCbhPardoSubbacias.join('|')}`}
+            data={{
+              ...cbhPardoCorregosGeoJson,
+              features: !showCbhPardoCorregos && activeCbhPardoSubbacias.length > 0
+                ? cbhPardoCorregosGeoJson.features.filter((f: any) =>
+                    activeCbhPardoSubbacias.includes(f.properties?.subbacia)
+                  )
+                : cbhPardoCorregosGeoJson.features
+            }}
+            onEachFeature={(feature, layer) => {
+              if (feature.properties) {
+                const p = feature.properties;
+                layer.bindPopup(`
+                  <div style="font-family: Inter, sans-serif; font-size: 13px; line-height: 1.5;">
+                    <h3 style="margin: 0 0 6px 0; color: #0284c7; font-size: 15px;">${p.nome || 'Córrego / Afluente'}</h3>
+                    <p style="margin: 0;"><strong>Tipo:</strong> ${p.tipo || 'Curso d\'água'}</p>
+                    <p style="margin: 0;"><strong>Sub-bacia:</strong> ${p.subbacia || 'N/A'}</p>
+                    <p style="margin: 0;"><strong>Extensão do Trecho:</strong> ${p.comprimento_km ? p.comprimento_km.toLocaleString('pt-BR') : 'N/A'} km</p>
+                    <p style="margin: 0;"><strong>Área de Contribuição:</strong> ${p.area_km2 ? p.area_km2.toLocaleString('pt-BR') : 'N/A'} km²</p>
+                    <p style="margin: 0;"><strong>Municípios:</strong> ${Array.isArray(p.municipios) && p.municipios.length > 0 ? p.municipios.join(', ') : 'N/A'}</p>
+                    <p style="margin: 0;"><strong>Domínio:</strong> ${p.dominio || 'Estadual'}</p>
+                  </div>
+                `);
+              }
+            }}
+            style={(feature) => {
+              const isHighlighted = activeCbhPardoSubbacias.includes(feature?.properties?.subbacia);
+              return {
+                color: isHighlighted ? '#0369a1' : '#0284c7',
+                weight: isHighlighted ? 3.5 : 2,
+                opacity: isHighlighted ? 1 : 0.85
+              };
             }}
           />
         )}
@@ -885,6 +1147,63 @@ export const MapArea: React.FC<MapAreaProps> = ({
                   </div>
                 );
               })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {showClimateHeatmap && (
+        <div style={{
+          position: 'absolute',
+          bottom: baciaHeatmap !== 'none' && showBaciasIbge ? '175px' : '24px',
+          right: '20px',
+          zIndex: 1000,
+          backgroundColor: 'rgba(255, 255, 255, 0.96)',
+          backdropFilter: 'blur(6px)',
+          padding: '12px 14px',
+          borderRadius: '8px',
+          boxShadow: '0 4px 12px rgba(0,0,0,0.16)',
+          border: '1px solid #cbd5e1',
+          fontFamily: 'Inter, sans-serif',
+          maxWidth: '270px'
+        }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginBottom: '8px' }}>
+            <h4 style={{ margin: 0, fontSize: '13px', fontWeight: 700, color: '#0f172a' }}>
+              Alertas & Calor (INMET / Open-Meteo)
+            </h4>
+            {onCloseClimateHeatmap && (
+              <button
+                type="button"
+                onClick={onCloseClimateHeatmap}
+                title="Fechar Mapa de Calor"
+                style={{ background: 'none', border: 'none', color: '#64748b', padding: '0 4px', cursor: 'pointer', fontSize: '16px', lineHeight: 1 }}
+              >
+                &times;
+              </button>
+            )}
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '12px', color: '#334155' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <span style={{ width: '14px', height: '14px', backgroundColor: '#ef4444', border: '1px solid #b91c1c', borderRadius: '3px', flexShrink: 0 }} />
+              <span><strong>Vermelho:</strong> Grande Perigo</span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <span style={{ width: '14px', height: '14px', backgroundColor: '#f97316', border: '1px solid #ea580c', borderRadius: '3px', flexShrink: 0 }} />
+              <span><strong>Laranja:</strong> Perigo</span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <span style={{ width: '14px', height: '14px', backgroundColor: '#facc15', border: '1px solid #ca8a04', borderRadius: '3px', flexShrink: 0 }} />
+              <span><strong>Amarelo:</strong> Perigo Potencial</span>
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <span style={{ width: '14px', height: '14px', backgroundColor: '#22c55e', border: '1px solid #16a34a', borderRadius: '3px', flexShrink: 0 }} />
+              <span><strong>Verde:</strong> Sem Aviso Vigente</span>
+            </div>
+          </div>
+          {climateReport && selectedMunicipality === climateReport.municipalityName && (
+            <div style={{ marginTop: '8px', paddingTop: '6px', borderTop: '1px solid #e2e8f0', fontSize: '11px', color: '#475569' }}>
+              <strong>{climateReport.municipalityName}:</strong> {RISK_LEVEL_STYLES[climateReport.highestLevel].label}
+              {climateReport.inmetAlerts.length > 0 ? ` (${climateReport.inmetAlerts.length} aviso(s) INMET)` : ''}
             </div>
           )}
         </div>

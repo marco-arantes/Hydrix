@@ -1,20 +1,49 @@
 import React, { useState, useEffect } from 'react';
-import { Info, Users, Maximize, Hash, DollarSign, Activity, Globe, PanelRightClose } from 'lucide-react';
+import { Info, Users, Maximize, Hash, DollarSign, Activity, Globe, PanelRightClose, CloudLightning, Flame } from 'lucide-react';
 import { getIbgeDataByMunicipalityName, getIbgeMunicipalityStats, getPrefeituraUrl, getMunicipalityUf, type IBGEMunicipio, type IBGEStats } from '../utils/ibge';
+import {
+  fetchAllInmetAlerts,
+  filterInmetAlertsForMunicipality,
+  fetchMunicipalityClimateReport,
+  RISK_LEVEL_STYLES,
+  type ClimateRiskLevel,
+  type MunicipalityClimateReport
+} from '../utils/climateAlerts';
+import { ClimateAlertsModal } from './ClimateAlertsModal';
 import type { MarkerEvent } from '../types';
 
 interface RightSidebarProps {
   selectedMunicipality: string | null;
   markers: MarkerEvent[];
   onCollapse?: () => void;
+  showClimateHeatmap?: boolean;
+  onToggleClimateHeatmap?: () => void;
+  onClimateReportChange?: (report: MunicipalityClimateReport | null) => void;
 }
 
-export const RightSidebar: React.FC<RightSidebarProps> = ({ selectedMunicipality, markers, onCollapse }) => {
+export const RightSidebar: React.FC<RightSidebarProps> = ({
+  selectedMunicipality,
+  markers,
+  onCollapse,
+  showClimateHeatmap = false,
+  onToggleClimateHeatmap,
+  onClimateReportChange
+}) => {
   const [ibgeData, setIbgeData] = useState<IBGEMunicipio | null>(null);
   const [ibgeStats, setIbgeStats] = useState<IBGEStats | null>(null);
   const [loadingIbge, setLoadingIbge] = useState<boolean>(false);
+  const [showAlertsModal, setShowAlertsModal] = useState<boolean>(false);
+  const [climateReport, setClimateReport] = useState<MunicipalityClimateReport | null>(null);
+  const [loadingClimate, setLoadingClimate] = useState<boolean>(false);
+  const [inmetBadgeLevel, setInmetBadgeLevel] = useState<ClimateRiskLevel>('normal');
+  const [inmetBadgeCount, setInmetBadgeCount] = useState<number>(0);
 
   useEffect(() => {
+    setClimateReport(null);
+    setInmetBadgeLevel('normal');
+    setInmetBadgeCount(0);
+    if (onClimateReportChange) onClimateReportChange(null);
+
     if (selectedMunicipality) {
       setLoadingIbge(true);
       setIbgeStats(null);
@@ -28,12 +57,48 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ selectedMunicipality
         } else {
           setLoadingIbge(false);
         }
+
+        // Pré-carrega o nível de alerta oficial INMET para exibir badge no botão "Avisos Climáticos"
+        fetchAllInmetAlerts().then(allAlerts => {
+          const matched = filterInmetAlertsForMunicipality(allAlerts, data?.id, selectedMunicipality);
+          setInmetBadgeCount(matched.length);
+          setInmetBadgeLevel(matched.length > 0 ? matched[0].level : 'normal');
+        });
       });
     } else {
       setIbgeData(null);
       setIbgeStats(null);
     }
   }, [selectedMunicipality]);
+
+  const loadFullClimateReport = async (force = false) => {
+    if (!selectedMunicipality) return;
+    if (!force && climateReport && climateReport.municipalityName === selectedMunicipality) return;
+    setLoadingClimate(true);
+    try {
+      const report = await fetchMunicipalityClimateReport(selectedMunicipality, ibgeData?.id);
+      setClimateReport(report);
+      setInmetBadgeCount(report.inmetAlerts.length);
+      setInmetBadgeLevel(report.inmetHighestLevel);
+      if (onClimateReportChange) onClimateReportChange(report);
+    } catch (err) {
+      console.error('Erro ao carregar relatório climático:', err);
+    } finally {
+      setLoadingClimate(false);
+    }
+  };
+
+  // Se o mapa de calor for ativado enquanto o município está selecionado, garante que o relatório climático seja carregado
+  useEffect(() => {
+    if (showClimateHeatmap && selectedMunicipality && (!climateReport || climateReport.municipalityName !== selectedMunicipality)) {
+      loadFullClimateReport();
+    }
+  }, [showClimateHeatmap, selectedMunicipality, ibgeData?.id]);
+
+  const handleOpenClimateAlerts = () => {
+    setShowAlertsModal(true);
+    loadFullClimateReport();
+  };
 
   const municipalityEvents = React.useMemo(() => {
     if (!selectedMunicipality) return [];
@@ -193,6 +258,57 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ selectedMunicipality
               <Globe size={14} />
               Site do Município
             </a>
+
+            <button
+              type="button"
+              onClick={handleOpenClimateAlerts}
+              style={{
+                fontSize: '0.85rem',
+                padding: '0.55rem 0.75rem',
+                backgroundColor: inmetBadgeLevel === 'normal' ? '#0284c7' : RISK_LEVEL_STYLES[inmetBadgeLevel].mapFill,
+                color: inmetBadgeLevel === 'amarelo' ? '#422006' : '#ffffff',
+                border: inmetBadgeLevel === 'normal' ? 'none' : `1px solid ${RISK_LEVEL_STYLES[inmetBadgeLevel].mapStroke}`,
+                fontWeight: 600,
+                justifyContent: 'center'
+              }}
+              title="Consultar avisos meteorológicos (INMET), previsão, pontos de atenção e indicadores climáticos"
+            >
+              <CloudLightning size={15} />
+              <span>Avisos Climáticos</span>
+              {inmetBadgeCount > 0 && (
+                <span style={{
+                  backgroundColor: 'rgba(0,0,0,0.2)',
+                  color: inmetBadgeLevel === 'amarelo' ? '#422006' : '#ffffff',
+                  fontSize: '0.7rem',
+                  fontWeight: 700,
+                  padding: '1px 6px',
+                  borderRadius: '999px'
+                }}>
+                  {inmetBadgeCount}
+                </span>
+              )}
+            </button>
+
+            {onToggleClimateHeatmap && (
+              <button
+                type="button"
+                onClick={onToggleClimateHeatmap}
+                className={showClimateHeatmap ? 'btn-danger' : 'btn-outline'}
+                style={{
+                  fontSize: '0.8rem',
+                  padding: '0.45rem 0.75rem',
+                  backgroundColor: showClimateHeatmap ? '#ea580c' : '#ffffff',
+                  color: showClimateHeatmap ? '#ffffff' : '#9a3412',
+                  borderColor: '#fdba74',
+                  fontWeight: 600,
+                  justifyContent: 'center'
+                }}
+                title="Exibir ou ocultar Mapa de Calor Climático e Polígonos de Alertas INMET no mapa"
+              >
+                <Flame size={15} />
+                {showClimateHeatmap ? 'Ocultar Mapa de Calor' : 'Mapa de Calor / Alertas'}
+              </button>
+            )}
           </div>
 
           <div style={{ marginTop: '1rem', paddingTop: '1rem', borderTop: '1px solid #bae6fd' }}>
@@ -217,6 +333,22 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({ selectedMunicipality
           </div>
         </div>
       </div>
+
+      {showAlertsModal && selectedMunicipality && (
+        <ClimateAlertsModal
+          municipalityName={selectedMunicipality}
+          ibgeData={ibgeData}
+          ibgeStats={ibgeStats}
+          report={climateReport}
+          loading={loadingClimate}
+          showClimateHeatmap={showClimateHeatmap}
+          onToggleClimateHeatmap={() => {
+            if (onToggleClimateHeatmap) onToggleClimateHeatmap();
+          }}
+          onRefresh={() => loadFullClimateReport(true)}
+          onClose={() => setShowAlertsModal(false)}
+        />
+      )}
     </aside>
   );
 };

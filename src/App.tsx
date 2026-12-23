@@ -10,6 +10,7 @@ import { Auth, UpdatePassword } from './components/Auth';
 import { AdminPanel } from './components/AdminPanel';
 import { LogOut, Settings, X, ShieldCheck } from 'lucide-react';
 import * as XLSX from 'xlsx';
+import type { MunicipalityClimateReport } from './utils/climateAlerts';
 import './index.css';
 
 const formatCityPath = (cityString: string) => {
@@ -50,6 +51,9 @@ function App() {
   const [showMeso, setShowMeso] = useLocalStorage<boolean>('show-meso', false);
   const [baciaHeatmap, setBaciaHeatmap] = useLocalStorage<string>('bacia-heatmap', 'none');
   const [activeBacias, setActiveBacias] = useLocalStorage<string[]>('active-bacias', []);
+  const [showCbhPardoSubbacias, setShowCbhPardoSubbacias] = useLocalStorage<boolean>('show-cbh-pardo-subbacias', false);
+  const [showCbhPardoCorregos, setShowCbhPardoCorregos] = useLocalStorage<boolean>('show-cbh-pardo-corregos', false);
+  const [activeCbhPardoSubbacias, setActiveCbhPardoSubbacias] = useLocalStorage<string[]>('active-cbh-pardo-subbacias', []);
 
   // Auth and Roles
   const [session, setSession] = useState<any>(null);
@@ -61,6 +65,8 @@ function App() {
   const [showLeftSidebar, setShowLeftSidebar] = useState(true);
   const [showRightSidebar, setShowRightSidebar] = useState(true);
   const [locateRequest, setLocateRequest] = useState<{ query: string; timestamp: number } | null>(null);
+  const [showClimateHeatmap, setShowClimateHeatmap] = useState(false);
+  const [climateReport, setClimateReport] = useState<MunicipalityClimateReport | null>(null);
   
   // Locked City state for URL paths
   const [lockedCityPath, setLockedCityPath] = useState<string | null>(null);
@@ -432,6 +438,12 @@ function App() {
                 setBaciaHeatmap={setBaciaHeatmap}
                 activeBacias={activeBacias}
                 setActiveBacias={setActiveBacias}
+                showCbhPardoSubbacias={showCbhPardoSubbacias}
+                setShowCbhPardoSubbacias={setShowCbhPardoSubbacias}
+                showCbhPardoCorregos={showCbhPardoCorregos}
+                setShowCbhPardoCorregos={setShowCbhPardoCorregos}
+                activeCbhPardoSubbacias={activeCbhPardoSubbacias}
+                setActiveCbhPardoSubbacias={setActiveCbhPardoSubbacias}
                 userRole={profile?.role}
                 userMunicipality={profile?.municipality}
                 canExport={canDelete}
@@ -440,6 +452,9 @@ function App() {
                 onShowContato={() => setShowContato(true)}
                 onCollapse={() => setShowLeftSidebar(false)}
                 onLocateMunicipality={(query) => setLocateRequest({ query, timestamp: Date.now() })}
+                showClimateHeatmap={showClimateHeatmap}
+                onToggleClimateHeatmap={() => setShowClimateHeatmap(prev => !prev)}
+                onClimateReportChange={setClimateReport}
               />
             )}
 
@@ -460,6 +475,9 @@ function App() {
               showMeso={showMeso}
               baciaHeatmap={baciaHeatmap}
               activeBacias={activeBacias}
+              showCbhPardoSubbacias={showCbhPardoSubbacias}
+              showCbhPardoCorregos={showCbhPardoCorregos}
+              activeCbhPardoSubbacias={activeCbhPardoSubbacias}
               lockedCityPath={lockedCityPath}
               showLeftSidebar={showLeftSidebar}
               onShowLeftSidebar={() => setShowLeftSidebar(true)}
@@ -468,6 +486,9 @@ function App() {
               selectedEventType={filter.eventType}
               onSelectEventType={(eventType) => setFilter(prev => ({ ...prev, eventType }))}
               locateRequest={locateRequest}
+              showClimateHeatmap={showClimateHeatmap}
+              climateReport={climateReport}
+              onCloseClimateHeatmap={() => setShowClimateHeatmap(false)}
             />
 
             {showRightSidebar && (
@@ -476,6 +497,9 @@ function App() {
                   selectedMunicipality={selectedMunicipality}
                   markers={markers}
                   onCollapse={() => setShowRightSidebar(false)}
+                  showClimateHeatmap={showClimateHeatmap}
+                  onToggleClimateHeatmap={() => setShowClimateHeatmap(prev => !prev)}
+                  onClimateReportChange={setClimateReport}
                 />
               </div>
             )}

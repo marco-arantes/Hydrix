@@ -116,6 +116,13 @@ export async function getIbgeDataByMunicipalityName(name: string): Promise<IBGEM
       found = municipios.find(m => normalizeMuni(m) === normalizedSearch);
     }
 
+    // 4. Fallback por prefixo caso o usuário tenha digitado parcialmente
+    if (!found && normalizedSearch.length >= 3) {
+      found = municipios.find(m =>
+        normalizeMuni(m).startsWith(normalizedSearch) && getMunicipalityUf(m)?.sigla === 'SP'
+      ) || municipios.find(m => normalizeMuni(m).startsWith(normalizedSearch));
+    }
+
     return found || null;
   } catch (error) {
     console.error("Erro ao buscar município no IBGE:", error);

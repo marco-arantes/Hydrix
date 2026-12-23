@@ -2,6 +2,7 @@ import React from 'react';
 import type { FilterState, MarkerEvent } from '../types';
 import { Filter, MapPin, Download, PanelLeftClose, Search } from 'lucide-react';
 import { RightSidebar } from './RightSidebar';
+import type { MunicipalityClimateReport } from '../utils/climateAlerts';
 
 interface SidebarProps {
   filter: FilterState;
@@ -18,12 +19,21 @@ interface SidebarProps {
   onExport: (format: 'csv' | 'xlsx') => void;
   activeBacias: string[];
   setActiveBacias: React.Dispatch<React.SetStateAction<string[]>>;
+  showCbhPardoSubbacias: boolean;
+  setShowCbhPardoSubbacias: React.Dispatch<React.SetStateAction<boolean>>;
+  showCbhPardoCorregos: boolean;
+  setShowCbhPardoCorregos: React.Dispatch<React.SetStateAction<boolean>>;
+  activeCbhPardoSubbacias: string[];
+  setActiveCbhPardoSubbacias: React.Dispatch<React.SetStateAction<string[]>>;
   userRole?: string;
   userMunicipality?: string | null;
   onShowInstitucional?: () => void;
   onShowContato?: () => void;
   onCollapse?: () => void;
   onLocateMunicipality?: (query: string) => void;
+  showClimateHeatmap?: boolean;
+  onToggleClimateHeatmap?: () => void;
+  onClimateReportChange?: (report: MunicipalityClimateReport | null) => void;
 }
 
 export const Sidebar: React.FC<SidebarProps & {
@@ -47,12 +57,18 @@ export const Sidebar: React.FC<SidebarProps & {
   showMeso, setShowMeso,
   baciaHeatmap, setBaciaHeatmap,
   activeBacias, setActiveBacias,
+  showCbhPardoSubbacias, setShowCbhPardoSubbacias,
+  showCbhPardoCorregos, setShowCbhPardoCorregos,
+  activeCbhPardoSubbacias, setActiveCbhPardoSubbacias,
   userRole, userMunicipality,
   onShowInstitucional, onShowContato, onCollapse, onLocateMunicipality,
+  showClimateHeatmap, onToggleClimateHeatmap, onClimateReportChange,
   canExport, onExport
 }) => {
     const [baciaList, setBaciaList] = React.useState<string[]>([]);
     const [baciaSearch, setBaciaSearch] = React.useState('');
+    const [cbhPardoRawItems, setCbhPardoRawItems] = React.useState<{ subbacia: string; municipios: string[] }[]>([]);
+    const [cbhPardoSelected, setCbhPardoSelected] = React.useState('');
     const [locateQuery, setLocateQuery] = React.useState('');
 
     const handleLocateSubmit = () => {
@@ -71,7 +87,59 @@ export const Sidebar: React.FC<SidebarProps & {
           }
         })
         .catch(err => console.error('Erro ao carregar lista de bacias:', err));
+
+      fetch('/cbh_pardo_subbacias.geojson')
+        .then(res => res.json())
+        .then(data => {
+          if (data && data.features) {
+            const items = data.features
+              .map((f: any) => ({
+                subbacia: f.properties?.subbacia || '',
+                municipios: Array.isArray(f.properties?.municipios) ? f.properties.municipios : []
+              }))
+              .filter((item: { subbacia: string }) => Boolean(item.subbacia) && !item.subbacia.includes('Drenagem Local'));
+            setCbhPardoRawItems(items);
+          }
+        })
+        .catch(err => console.error('Erro ao carregar sub-bacias do CBH-Pardo:', err));
     }, []);
+
+    // Município atualmente selecionado no mapa ou filtrado no painel lateral
+    const activeMunicipalityName = React.useMemo(() => {
+      const raw = selectedMunicipality || filter.municipality || (userRole === 'CIDADÃO' ? userMunicipality : '') || '';
+      return raw.split('-')[0].split(',')[0].trim();
+    }, [selectedMunicipality, filter.municipality, userRole, userMunicipality]);
+
+    const cbhPardoSubbaciaList = React.useMemo(() => {
+      const normalize = (s: string) => s.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+      const normMuni = activeMunicipalityName ? normalize(activeMunicipalityName) : '';
+
+      const filtered = normMuni
+        ? cbhPardoRawItems.filter(item =>
+            item.municipios.some(m => normalize(m) === normMuni)
+          )
+        : cbhPardoRawItems;
+
+      const uniqueNames = Array.from(new Set(filtered.map(i => i.subbacia)));
+      return uniqueNames.sort((a, b) => a.localeCompare(b, 'pt-BR'));
+    }, [cbhPardoRawItems, activeMunicipalityName]);
+
+    React.useEffect(() => {
+      setCbhPardoSelected('');
+    }, [activeMunicipalityName]);
+
+    const handleAddCbhPardoSubbacia = (selectedName: string) => {
+      const trimmed = selectedName.trim();
+      if (!trimmed) return;
+      if (!activeCbhPardoSubbacias.includes(trimmed)) {
+        setActiveCbhPardoSubbacias([...activeCbhPardoSubbacias, trimmed]);
+      }
+      setCbhPardoSelected('');
+    };
+
+    const handleRemoveCbhPardoSubbacia = (name: string) => {
+      setActiveCbhPardoSubbacias(activeCbhPardoSubbacias.filter(b => b !== name));
+    };
 
     const handleAddBacia = (name: string) => {
       if (name && baciaList.includes(name) && !activeBacias.includes(name)) {
@@ -402,9 +470,106 @@ export const Sidebar: React.FC<SidebarProps & {
             </div>
           </div>
 
+          <div className="filter-group" style={{ marginTop: '1rem', padding: '1rem', backgroundColor: '#ecfeff', border: '1px solid #a5f3fc', borderRadius: 'var(--radius-md)' }}>
+            <label style={{ fontWeight: 600, color: '#0e7490', display: 'block', marginBottom: '0.5rem' }}>
+              Sub-bacias do CBH-Pardo (UGRHI-04)
+            </label>
+            <p style={{ fontSize: '0.72rem', color: '#155e75', marginBottom: '0.6rem', lineHeight: 1.35 }}>
+              Divisões hidrográficas locais, afluentes e córregos da UGRHI-04 (Base Ottocodificada 1:5.000 — ANA/INDE).
+            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', fontSize: '0.85rem', color: '#0f172a' }}>
+                <input
+                  type="checkbox"
+                  checked={showCbhPardoSubbacias}
+                  onChange={(e) => setShowCbhPardoSubbacias(e.target.checked)}
+                  style={{ width: 'auto' }}
+                />
+                <strong>Mostrar todas as Sub-bacias (Áreas)</strong>
+              </label>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', fontSize: '0.85rem', color: '#0f172a', marginBottom: '0.25rem' }}>
+                <input
+                  type="checkbox"
+                  checked={showCbhPardoCorregos}
+                  onChange={(e) => setShowCbhPardoCorregos(e.target.checked)}
+                  style={{ width: 'auto' }}
+                />
+                <strong>Mostrar Córregos e Afluentes</strong>
+              </label>
+
+              <div style={{ borderTop: '1px solid #a5f3fc', paddingTop: '0.5rem' }}>
+                <p style={{ fontSize: '0.75rem', color: '#155e75', marginBottom: '0.35rem' }}>
+                  {activeMunicipalityName
+                    ? `Filtrar por sub-bacia, ribeirão ou córrego (${activeMunicipalityName} • ${cbhPardoSubbaciaList.length}):`
+                    : `Filtrar por sub-bacia, ribeirão ou córrego (${cbhPardoSubbaciaList.length}):`}
+                </p>
+                <div style={{ display: 'flex', gap: '0.5rem' }}>
+                  <select
+                    value={cbhPardoSelected}
+                    onChange={(e) => setCbhPardoSelected(e.target.value)}
+                    disabled={cbhPardoSubbaciaList.length === 0}
+                    style={{
+                      flex: 1,
+                      padding: '6px',
+                      fontSize: '0.82rem',
+                      backgroundColor: cbhPardoSubbaciaList.length === 0 ? '#f1f5f9' : '#fff',
+                      cursor: cbhPardoSubbaciaList.length === 0 ? 'not-allowed' : 'pointer'
+                    }}
+                  >
+                    <option value="">
+                      {cbhPardoSubbaciaList.length === 0
+                        ? (activeMunicipalityName ? `Sem córregos da UGRHI-04 em ${activeMunicipalityName}` : 'Carregando...')
+                        : 'Selecione um córrego ou sub-bacia...'}
+                    </option>
+                    {cbhPardoSubbaciaList.map(sub => (
+                      <option key={sub} value={sub}>{sub}</option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={!cbhPardoSelected}
+                    onClick={() => handleAddCbhPardoSubbacia(cbhPardoSelected)}
+                    className="btn-primary"
+                    style={{
+                      padding: '6px 12px',
+                      backgroundColor: cbhPardoSelected ? '#0891b2' : '#94a3b8',
+                      cursor: cbhPardoSelected ? 'pointer' : 'not-allowed'
+                    }}
+                  >
+                    Filtrar
+                  </button>
+                </div>
+
+                {activeCbhPardoSubbacias.length > 0 && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.4rem', marginTop: '0.5rem' }}>
+                    {activeCbhPardoSubbacias.map(sub => (
+                      <span key={sub} style={{ display: 'flex', alignItems: 'center', gap: '0.25rem', backgroundColor: '#fff', border: '1px solid #67e8f9', padding: '2px 6px', borderRadius: '4px', fontSize: '0.75rem', color: '#0e7490', fontWeight: 500 }}>
+                        {sub}
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveCbhPardoSubbacia(sub)}
+                          style={{ background: 'none', border: 'none', color: '#ef4444', padding: 0, marginLeft: '4px', cursor: 'pointer', display: 'flex', alignItems: 'center' }}
+                        >
+                          &times;
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
           {/* Mobile Right Sidebar Placeholder */}
           <div className="mobile-right-sidebar">
-            <RightSidebar selectedMunicipality={selectedMunicipality} markers={markers} />
+            <RightSidebar
+              selectedMunicipality={selectedMunicipality}
+              markers={markers}
+              showClimateHeatmap={showClimateHeatmap}
+              onToggleClimateHeatmap={onToggleClimateHeatmap}
+              onClimateReportChange={onClimateReportChange}
+            />
           </div>
 
           <div style={{ marginTop: 'auto', paddingTop: '20px', borderTop: '1px solid var(--border-color)' }}>
