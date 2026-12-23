@@ -2,6 +2,17 @@ export type UserRole = 'ADMIN' | 'GESTOR' | 'CIDADÃO';
 export type EventSeverity = 'Baixa' | 'Média' | 'Alta';
 export type EventStatus = 'Aberto' | 'Em Atendimento' | 'Resolvido';
 
+export interface EventAddress {
+  street?: string;
+  street_number?: string;
+  complement?: string;
+  neighborhood?: string;
+  city?: string;
+  state?: string;
+  country?: string;
+  postal_code?: string;
+}
+
 export interface UserProfile {
   id: string;
   email: string;
@@ -10,7 +21,7 @@ export interface UserProfile {
   municipality?: string;
 }
 
-export interface MarkerEvent {
+export interface MarkerEvent extends EventAddress {
   id: string;
   event_type_id: string; // Refers to event_types.id
   event_type_name?: string; // Loaded via JOIN for display/export
@@ -23,6 +34,7 @@ export interface MarkerEvent {
   user_id?: string;
   severity?: EventSeverity;
   status?: EventStatus;
+  photo_url?: string | null;
 }
 
 export interface FilterState {

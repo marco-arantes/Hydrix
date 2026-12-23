@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { MapContainer, TileLayer, Marker, Popup, useMapEvents, GeoJSON, WMSTileLayer } from 'react-leaflet';
 import L from 'leaflet';
-import type { MarkerEvent, EventSeverity, EventStatus } from '../types';
-import { fetchMunicipality } from '../utils/reverseGeocode';
-import { getIbgeDataByMunicipalityName } from '../utils/ibge';
+import { PanelLeftOpen, PanelRightOpen, Eye } from 'lucide-react';
+import type { MarkerEvent } from '../types';
+import { fetchMunicipality, geocodeMunicipality } from '../utils/reverseGeocode';
+import { getIbgeDataByMunicipalityName, getMunicipalityUf } from '../utils/ibge';
 import { getEventColor } from '../utils/eventColors';
 
 // Fix for leaflet internal icon missing issues in some environments
@@ -60,11 +61,109 @@ interface MapAreaProps {
   showMeso: boolean;
   baciaHeatmap: string;
   activeBacias: string[];
+  onEditMarker?: (marker: MarkerEvent) => void;
   onDeleteMarker?: (id: string) => void;
-  onUpdateSeverity?: (id: string, severity: EventSeverity) => Promise<void>;
-  onUpdateStatus?: (id: string, status: EventStatus) => Promise<void>;
   lockedCityPath?: string | null;
+  showLeftSidebar?: boolean;
+  onShowLeftSidebar?: () => void;
+  showRightSidebar?: boolean;
+  onShowRightSidebar?: () => void;
+  selectedEventType?: string;
+  onSelectEventType?: (eventType: string) => void;
+  locateRequest?: { query: string; timestamp: number } | null;
 }
+
+const MapLocator: React.FC<{
+  locateRequest?: { query: string; timestamp: number } | null;
+  onLocated: (name: string, geojson?: any) => void;
+}> = ({ locateRequest, onLocated }) => {
+  const map = useMapEvents({});
+  const onLocatedRef = useRef(onLocated);
+  const lastTimestampRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    onLocatedRef.current = onLocated;
+  }, [onLocated]);
+
+  useEffect(() => {
+    if (!locateRequest || !locateRequest.query.trim()) return;
+    if (lastTimestampRef.current === locateRequest.timestamp) return;
+    lastTimestampRef.current = locateRequest.timestamp;
+
+    let active = true;
+
+    const locate = async () => {
+      const query = locateRequest.query.trim();
+      try {
+        // 1. Buscar município oficial no IBGE e desenhar sua malha territorial
+        const ibgeMuni = await getIbgeDataByMunicipalityName(query);
+        if (ibgeMuni && active) {
+          try {
+            const geoRes = await fetch(`https://servicodados.ibge.gov.br/api/v3/malhas/municipios/${ibgeMuni.id}?formato=application/vnd.geo+json`);
+            if (geoRes.ok) {
+              const geoJson = await geoRes.json();
+              if (active && geoJson) {
+                const layer = L.geoJSON(geoJson);
+                const bounds = layer.getBounds();
+                if (bounds.isValid()) {
+                  map.fitBounds(bounds, { padding: [30, 30], maxZoom: 13 });
+                  onLocatedRef.current(ibgeMuni.nome, geoJson);
+                  return;
+                }
+              }
+            }
+          } catch (geoErr) {
+            console.warn('Falha ao carregar malha do IBGE para localização:', geoErr);
+          }
+
+          // Se encontrou no IBGE mas falhou malha, tenta geocodificar para centralizar
+          const ufName = getMunicipalityUf(ibgeMuni)?.nome || '';
+          const coords = await geocodeMunicipality(`${ibgeMuni.nome}${ufName ? `, ${ufName}` : ''}, Brasil`);
+          if (active && coords) {
+            map.flyTo([coords.lat, coords.lng], 12);
+            onLocatedRef.current(ibgeMuni.nome);
+            return;
+          }
+        }
+
+        // 2. Fallback para geocodificação direta (Photon / Nominatim)
+        const coords = await geocodeMunicipality(`${query}, Brasil`);
+        if (active && coords) {
+          map.flyTo([coords.lat, coords.lng], 12);
+          onLocatedRef.current(query.split('-')[0].trim());
+          return;
+        }
+
+        if (active) {
+          alert(`Município "${query}" não encontrado. Verifique o nome digitado.`);
+        }
+      } catch (err) {
+        console.error('Erro ao localizar município:', err);
+        if (active) {
+          alert('Não foi possível localizar o município no momento.');
+        }
+      }
+    };
+
+    locate();
+    return () => { active = false; };
+  }, [locateRequest, map]);
+
+  return null;
+};
+
+const MapResizer: React.FC = () => {
+  const map = useMapEvents({});
+  useEffect(() => {
+    const container = map.getContainer();
+    const observer = new ResizeObserver(() => {
+      map.invalidateSize();
+    });
+    observer.observe(container);
+    return () => observer.disconnect();
+  }, [map]);
+  return null;
+};
 
 const MapEvents: React.FC<{ onMapClick: (lat: number, lng: number) => void }> = ({ onMapClick }) => {
   useMapEvents({
@@ -173,7 +272,9 @@ const MapLocker: React.FC<{ lockedPath: string, onFound: (name: string, geojson:
 export const MapArea: React.FC<MapAreaProps> = ({
   markers, availableTypes, onMapClick, showUgrhi4, isInsertMode,
   selectedMunicipality, setSelectedMunicipality,
-  mapLayer, showBiomas, showVegetation, showBaciasIbge, showMeso, baciaHeatmap, activeBacias, onDeleteMarker, onUpdateSeverity, onUpdateStatus, lockedCityPath
+  mapLayer, showBiomas, showVegetation, showBaciasIbge, showMeso, baciaHeatmap, activeBacias, onEditMarker, onDeleteMarker, lockedCityPath,
+  showLeftSidebar = true, onShowLeftSidebar, showRightSidebar = true, onShowRightSidebar,
+  selectedEventType = '', onSelectEventType, locateRequest
 }) => {
   // Centro aproximado da Bacia do Pardo (UGRHI-4), perto de Ribeirão Preto
   const defaultCenter: [number, number] = [-21.1, -47.8];
@@ -198,10 +299,22 @@ export const MapArea: React.FC<MapAreaProps> = ({
   const [ugrhiGeoJson, setUgrhiGeoJson] = useState<any>(null);
   const [baciasIbgeGeoJson, setBaciasIbgeGeoJson] = useState<any>(null);
   const [mesoGeoJson, setMesoGeoJson] = useState<any>(null);
-  const [editingSeverities, setEditingSeverities] = useState<Record<string, EventSeverity>>({});
-  const [savingSeverityId, setSavingSeverityId] = useState<string | null>(null);
-  const [editingStatuses, setEditingStatuses] = useState<Record<string, EventStatus>>({});
-  const [savingStatusId, setSavingStatusId] = useState<string | null>(null);
+
+  const formatAddressDisplay = (marker: MarkerEvent) => {
+    const parts: string[] = [];
+    if (marker.street) {
+      parts.push(marker.street_number ? `${marker.street}, ${marker.street_number}` : marker.street);
+    } else if (marker.street_number) {
+      parts.push(`Nº ${marker.street_number}`);
+    }
+    if (marker.complement) parts.push(marker.complement);
+    if (marker.neighborhood) parts.push(marker.neighborhood);
+    const cityState = [marker.city, marker.state].filter(Boolean).join(' - ');
+    if (cityState) parts.push(cityState);
+    if (marker.postal_code) parts.push(`CEP ${marker.postal_code}`);
+    if (marker.country) parts.push(marker.country);
+    return parts.join(', ');
+  };
 
   useEffect(() => {
     if (showUgrhi4 && !ugrhiGeoJson) {
@@ -299,11 +412,48 @@ export const MapArea: React.FC<MapAreaProps> = ({
 
   return (
     <div className="map-container" style={{ position: 'relative' }}>
+      {!showLeftSidebar && onShowLeftSidebar && (
+        <button
+          type="button"
+          className="map-panel-toggle-btn map-panel-toggle-left"
+          onClick={onShowLeftSidebar}
+          title="Mostrar painel Eventos Críticos"
+        >
+          <PanelLeftOpen size={16} />
+          <span>Mostrar Eventos Críticos</span>
+        </button>
+      )}
+
+      {!showRightSidebar && onShowRightSidebar && (
+        <button
+          type="button"
+          className="map-panel-toggle-btn map-panel-toggle-right"
+          onClick={onShowRightSidebar}
+          title="Mostrar painel Informações do Local"
+        >
+          <span>Mostrar Informações do Local</span>
+          <PanelRightOpen size={16} />
+        </button>
+      )}
+
       <MapContainer
         center={defaultCenter}
         zoom={zoomLevel}
         style={{ height: '100%', width: '100%' }}
       >
+        <MapResizer />
+        <MapLocator
+          locateRequest={locateRequest}
+          onLocated={(name, geojson) => {
+            setSelectedMunicipality(name);
+            if (geojson) {
+              setBoundaries(prev => ({
+                ...prev,
+                [name]: geojson
+              }));
+            }
+          }}
+        />
         {mapLayer === 'osm' ? (
           <TileLayer
             key="osm"
@@ -513,15 +663,15 @@ export const MapArea: React.FC<MapAreaProps> = ({
               <Popup>
                 <div style={{ padding: '4px' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
-                    <span 
-                      style={{ 
-                        width: '12px', 
-                        height: '12px', 
-                        borderRadius: '50%', 
-                        backgroundColor: markerColor, 
+                    <span
+                      style={{
+                        width: '12px',
+                        height: '12px',
+                        borderRadius: '50%',
+                        backgroundColor: markerColor,
                         display: 'inline-block',
                         flexShrink: 0
-                      }} 
+                      }}
                     />
                     <h3 style={{ margin: 0, fontSize: '1rem', color: 'var(--primary-color)' }}>
                       {marker.event_type_name || 'Desconhecido'}
@@ -534,95 +684,80 @@ export const MapArea: React.FC<MapAreaProps> = ({
                     <strong>Local:</strong> {marker.municipality}
                   </p>
                   <p style={{ margin: '4px 0', fontSize: '0.875rem' }}>
+                    <strong>Endereço:</strong> {formatAddressDisplay(marker) || 'Não informado'}
+                  </p>
+                  <p style={{ margin: '4px 0', fontSize: '0.875rem' }}>
                     <strong>Coordenadas:</strong> {marker.lat.toFixed(5)}, {marker.lng.toFixed(5)}
                   </p>
-                  <div style={{ margin: '6px 0', fontSize: '0.875rem', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                    <strong>Gravidade:</strong>
-                    {onUpdateSeverity ? (
-                      <>
-                        <select
-                          value={editingSeverities[marker.id] ?? (marker.severity || 'Baixa')}
-                          onChange={(e) => {
-                            const val = e.target.value as EventSeverity;
-                            setEditingSeverities(prev => ({ ...prev, [marker.id]: val }));
-                          }}
-                          style={{ padding: '4px 6px', fontSize: '0.8rem', borderRadius: '4px', border: '1px solid #cbd5e1', width: 'auto' }}
-                        >
-                          <option value="Baixa">Baixa</option>
-                          <option value="Média">Média</option>
-                          <option value="Alta">Alta</option>
-                        </select>
-                        <button
-                          type="button"
-                          disabled={savingSeverityId === marker.id}
-                          onClick={async (e) => {
-                            e.stopPropagation();
-                            const newSev = editingSeverities[marker.id] ?? (marker.severity || 'Baixa');
-                            setSavingSeverityId(marker.id);
-                            await onUpdateSeverity(marker.id, newSev);
-                            setSavingSeverityId(null);
-                          }}
-                          style={{ padding: '4px 8px', backgroundColor: 'var(--primary-color)', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '0.75rem', fontWeight: 600 }}
-                        >
-                          {savingSeverityId === marker.id ? 'Salvando...' : 'Salvar'}
-                        </button>
-                      </>
-                    ) : (
-                      <span>{marker.severity || 'Baixa'}</span>
-                    )}
-                  </div>
-                  <div style={{ margin: '6px 0', fontSize: '0.875rem', display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                    <strong>Status:</strong>
-                    {onUpdateStatus ? (
-                      <>
-                        <select
-                          value={editingStatuses[marker.id] ?? (marker.status || 'Aberto')}
-                          onChange={(e) => {
-                            const val = e.target.value as EventStatus;
-                            setEditingStatuses(prev => ({ ...prev, [marker.id]: val }));
-                          }}
-                          style={{ padding: '4px 6px', fontSize: '0.8rem', borderRadius: '4px', border: '1px solid #cbd5e1', width: 'auto' }}
-                        >
-                          <option value="Aberto">Aberto</option>
-                          <option value="Em Atendimento">Em Atendimento</option>
-                          <option value="Resolvido">Resolvido</option>
-                        </select>
-                        <button
-                          type="button"
-                          disabled={savingStatusId === marker.id}
-                          onClick={async (e) => {
-                            e.stopPropagation();
-                            const newStat = editingStatuses[marker.id] ?? (marker.status || 'Aberto');
-                            setSavingStatusId(marker.id);
-                            await onUpdateStatus(marker.id, newStat);
-                            setSavingStatusId(null);
-                          }}
-                          style={{ padding: '4px 8px', backgroundColor: 'var(--primary-color)', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '0.75rem', fontWeight: 600 }}
-                        >
-                          {savingStatusId === marker.id ? 'Salvando...' : 'Salvar'}
-                        </button>
-                      </>
-                    ) : (
-                      <span>{marker.status || 'Aberto'}</span>
-                    )}
-                  </div>
+                  <p style={{ margin: '4px 0', fontSize: '0.875rem' }}>
+                    <strong>Gravidade:</strong> {marker.severity || 'Baixa'}
+                  </p>
+                  <p style={{ margin: '4px 0', fontSize: '0.875rem' }}>
+                    <strong>Status:</strong> {marker.status || 'Aberto'}
+                  </p>
                   {marker.observation && (
                     <p style={{ margin: '8px 0 0 0', fontSize: '0.875rem', fontStyle: 'italic', color: 'var(--text-secondary)' }}>
                       "{marker.observation}"
                     </p>
                   )}
-                  {onDeleteMarker && (
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        if (window.confirm('Tem certeza que deseja excluir este evento?')) {
-                          onDeleteMarker(marker.id);
-                        }
-                      }}
-                      style={{ marginTop: '12px', padding: '6px 10px', backgroundColor: '#ef4444', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '0.75rem', width: '100%', fontWeight: 600 }}
-                    >
-                      Excluir Evento
-                    </button>
+                  {marker.photo_url && (
+                    <div style={{ marginTop: '8px' }}>
+                      <a
+                        href={marker.photo_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="Clique para abrir a foto expandida em nova aba"
+                        onClick={(e) => e.stopPropagation()}
+                        style={{ display: 'block', textDecoration: 'none' }}
+                      >
+                        <img
+                          src={marker.photo_url}
+                          alt={`Foto do evento: ${marker.event_type_name || 'Evento'}`}
+                          style={{
+                            width: '100%',
+                            maxHeight: '140px',
+                            objectFit: 'cover',
+                            borderRadius: '6px',
+                            border: '1px solid #cbd5e1',
+                            display: 'block',
+                            cursor: 'zoom-in'
+                          }}
+                        />
+                        <span style={{ display: 'block', marginTop: '3px', fontSize: '0.72rem', color: 'var(--primary-color)', textAlign: 'center' }}>
+                          Clique na foto para expandir
+                        </span>
+                      </a>
+                    </div>
+                  )}
+                  {(onEditMarker || onDeleteMarker) && (
+                    <div style={{ display: 'flex', gap: '8px', marginTop: '12px' }}>
+                      {onEditMarker && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onEditMarker(marker);
+                          }}
+                          style={{ flex: 1, padding: '6px 10px', backgroundColor: 'var(--primary-color)', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '0.75rem', fontWeight: 600 }}
+                        >
+                          Editar
+                        </button>
+                      )}
+                      {onDeleteMarker && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (window.confirm('Tem certeza que deseja excluir este evento?')) {
+                              onDeleteMarker(marker.id);
+                            }
+                          }}
+                          style={{ flex: 1, padding: '6px 10px', backgroundColor: '#ef4444', color: 'white', border: 'none', borderRadius: '4px', cursor: 'pointer', fontSize: '0.75rem', fontWeight: 600 }}
+                        >
+                          Excluir Evento
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               </Popup>
@@ -650,7 +785,7 @@ export const MapArea: React.FC<MapAreaProps> = ({
           overflow: 'hidden',
           fontFamily: 'Inter, sans-serif'
         }}>
-          <div 
+          <div
             onClick={() => setIsLegendOpen(!isLegendOpen)}
             style={{
               padding: '10px 14px',
@@ -660,29 +795,81 @@ export const MapArea: React.FC<MapAreaProps> = ({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'space-between',
+              gap: '8px',
               userSelect: 'none'
             }}
           >
             <span style={{ fontSize: '13px', fontWeight: 700, color: '#1e293b' }}>
               Legenda de Eventos
             </span>
-            <span style={{ fontSize: '12px', color: '#64748b' }}>
-              {isLegendOpen ? '▲' : '▼'}
-            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              {selectedEventType && onSelectEventType && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectEventType('');
+                  }}
+                  title={`Mostrando apenas "${selectedEventType}". Clique para mostrar todos os eventos`}
+                  aria-label="Mostrar todos os eventos"
+                  style={{
+                    padding: '3px 5px',
+                    backgroundColor: '#e0f2fe',
+                    color: 'var(--primary-color)',
+                    border: '1px solid #bae6fd',
+                    borderRadius: '4px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    cursor: 'pointer'
+                  }}
+                >
+                  <Eye size={15} />
+                </button>
+              )}
+              <span style={{ fontSize: '12px', color: '#64748b' }}>
+                {isLegendOpen ? '▲' : '▼'}
+              </span>
+            </div>
           </div>
 
           {isLegendOpen && (
             <div style={{
-              padding: '10px 14px',
+              padding: '8px 10px',
               overflowY: 'auto',
               display: 'flex',
               flexDirection: 'column',
-              gap: '7px'
+              gap: '4px'
             }}>
               {legendTypes.map(typeName => {
                 const color = getEventColor(typeName);
+                const isSelected = selectedEventType === typeName;
+                const isDimmed = Boolean(selectedEventType) && !isSelected;
+
                 return (
-                  <div key={typeName} style={{ display: 'flex', alignItems: 'center', gap: '9px', fontSize: '12px', color: '#334155' }}>
+                  <div
+                    key={typeName}
+                    onClick={() => {
+                      if (!onSelectEventType) return;
+                      onSelectEventType(isSelected ? '' : typeName);
+                    }}
+                    title={isSelected ? `Clique para mostrar todos os eventos` : `Filtrar apenas: ${typeName}`}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '9px',
+                      fontSize: '12px',
+                      color: isSelected ? '#0369a1' : '#334155',
+                      fontWeight: isSelected ? 700 : 400,
+                      backgroundColor: isSelected ? '#e0f2fe' : 'transparent',
+                      border: isSelected ? '1px solid #7dd3fc' : '1px solid transparent',
+                      borderRadius: '5px',
+                      padding: '4px 6px',
+                      cursor: onSelectEventType ? 'pointer' : 'default',
+                      opacity: isDimmed ? 0.45 : 1,
+                      transition: 'background-color 0.15s ease, opacity 0.15s ease'
+                    }}
+                  >
                     <span style={{
                       width: '14px',
                       height: '14px',
@@ -692,7 +879,7 @@ export const MapArea: React.FC<MapAreaProps> = ({
                       boxShadow: '0 0 0 1px #94a3b8',
                       flexShrink: 0
                     }} />
-                    <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={typeName}>
+                    <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                       {typeName}
                     </span>
                   </div>

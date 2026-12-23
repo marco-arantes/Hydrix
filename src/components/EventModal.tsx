@@ -1,17 +1,20 @@
 import React, { useState, useEffect } from 'react';
-import { X, Plus } from 'lucide-react';
+import { X, Plus, Camera, Trash2 } from 'lucide-react';
 import { v4 as uuidv4 } from 'uuid';
-import type { MarkerEvent, EventSeverity, EventStatus } from '../types';
-import { fetchMunicipality, geocodeMunicipality } from '../utils/reverseGeocode';
+import type { MarkerEvent, EventSeverity, EventStatus, UserRole } from '../types';
+import { fetchLocationDetails, geocodeMunicipality } from '../utils/reverseGeocode';
+import { uploadEventPhoto, validateEventPhoto } from '../utils/photoUpload';
 
 interface EventModalProps {
   lat?: number;
   lng?: number;
+  initialEvent?: MarkerEvent;
   onClose: () => void;
-  onSave: (event: MarkerEvent) => void;
+  onSave: (event: MarkerEvent) => Promise<void> | void;
   availableTypes: { id: string, name: string }[];
   onAddType: (newType: string) => void;
   userMunicipality?: string;
+  userRole?: UserRole;
 }
 
 const normalizeString = (str?: string | null) => {
@@ -30,44 +33,73 @@ const getLocalDateString = () => {
 export const EventModal: React.FC<EventModalProps> = ({
   lat,
   lng,
+  initialEvent,
   onClose,
   onSave,
   availableTypes,
   onAddType,
-  userMunicipality
+  userMunicipality,
+  userRole
 }) => {
-  const [typeId, setTypeId] = useState(availableTypes[0]?.id || '');
-  const [severity, setSeverity] = useState<EventSeverity>('Baixa');
-  const [status] = useState<EventStatus>('Aberto');
-  const [date, setDate] = useState(getLocalDateString());
+  const isEditMode = !!initialEvent;
+  const canEditAddress = userRole === 'ADMIN' || userRole === 'GESTOR';
+  const canEditStatus = isEditMode && (userRole === 'ADMIN' || userRole === 'GESTOR');
+  const canEditPhoto = !isEditMode || userRole === 'ADMIN' || userRole === 'GESTOR';
+  const [typeId, setTypeId] = useState(initialEvent?.event_type_id || availableTypes[0]?.id || '');
+  const [severity, setSeverity] = useState<EventSeverity>(initialEvent?.severity || 'Baixa');
+  const [status, setStatus] = useState<EventStatus>(initialEvent?.status || 'Aberto');
+  const [date, setDate] = useState(initialEvent?.date || getLocalDateString());
   const [time, setTime] = useState(
-    new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
+    initialEvent?.time || new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
   );
-  const [observation, setObservation] = useState('');
-  const [municipality, setMunicipality] = useState('');
-  const [formLat, setFormLat] = useState(lat !== undefined ? String(lat) : '');
-  const [formLng, setFormLng] = useState(lng !== undefined ? String(lng) : '');
+  const [observation, setObservation] = useState(initialEvent?.observation || '');
+  const [photoUrl, setPhotoUrl] = useState<string>(initialEvent?.photo_url || '');
+  const [selectedPhotoFile, setSelectedPhotoFile] = useState<File | null>(null);
+  const [photoPreviewUrl, setPhotoPreviewUrl] = useState<string>(initialEvent?.photo_url || '');
+  const [municipality, setMunicipality] = useState(initialEvent?.municipality || '');
+  const [street, setStreet] = useState(initialEvent?.street || '');
+  const [streetNumber, setStreetNumber] = useState(initialEvent?.street_number || '');
+  const [complement, setComplement] = useState(initialEvent?.complement || '');
+  const [neighborhood, setNeighborhood] = useState(initialEvent?.neighborhood || '');
+  const [city, setCity] = useState(initialEvent?.city || '');
+  const [stateName, setStateName] = useState(initialEvent?.state || '');
+  const [country, setCountry] = useState(initialEvent?.country || '');
+  const [postalCode, setPostalCode] = useState(initialEvent?.postal_code || '');
+  const [formLat, setFormLat] = useState(
+    initialEvent ? String(initialEvent.lat) : (lat !== undefined ? String(lat) : '')
+  );
+  const [formLng, setFormLng] = useState(
+    initialEvent ? String(initialEvent.lng) : (lng !== undefined ? String(lng) : '')
+  );
 
   const [isCreatingType, setIsCreatingType] = useState(false);
   const [newTypeName, setNewTypeName] = useState('');
-  const [isLoadingMunicipality, setIsLoadingMunicipality] = useState(lat !== undefined && lng !== undefined);
+  const [isLoadingMunicipality, setIsLoadingMunicipality] = useState(!isEditMode && lat !== undefined && lng !== undefined);
   const [isSaving, setIsSaving] = useState(false);
   const [isBlockedMunicipality, setIsBlockedMunicipality] = useState(false);
 
-  // Auto-fetch municipality based on Geolocation if lat/lng are provided
+  // Auto-fetch municipality and address fields based on Geolocation if creating a new event from map click
   useEffect(() => {
-    if (lat === undefined || lng === undefined) return;
+    if (isEditMode || lat === undefined || lng === undefined) return;
 
     let active = true;
-    const getMun = async () => {
+    const getLocation = async () => {
       setIsLoadingMunicipality(true);
-      const m = await fetchMunicipality(lat, lng);
+      const details = await fetchLocationDetails(lat, lng);
       if (active) {
-        setMunicipality(m);
+        setMunicipality(details.municipality);
+        setStreet(details.street);
+        setStreetNumber(details.street_number);
+        setComplement(details.complement);
+        setNeighborhood(details.neighborhood);
+        setCity(details.city);
+        setStateName(details.state);
+        setCountry(details.country);
+        setPostalCode(details.postal_code);
         setIsLoadingMunicipality(false);
 
-        if (userMunicipality && m) {
-          const normM = normalizeString(m);
+        if (userMunicipality && details.municipality) {
+          const normM = normalizeString(details.municipality);
           const normU = normalizeString(userMunicipality);
           if (!normM.includes(normU) && !normU.includes(normM)) {
             setIsBlockedMunicipality(true);
@@ -77,9 +109,46 @@ export const EventModal: React.FC<EventModalProps> = ({
         }
       }
     };
-    getMun();
+    getLocation();
     return () => { active = false; };
-  }, [lat, lng, userMunicipality]);
+  }, [isEditMode, lat, lng, userMunicipality]);
+
+  // Clean up object URL when photo preview changes or modal unmounts
+  useEffect(() => {
+    return () => {
+      if (photoPreviewUrl && photoPreviewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(photoPreviewUrl);
+      }
+    };
+  }, [photoPreviewUrl]);
+
+  const handlePhotoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const validationError = validateEventPhoto(file);
+    if (validationError) {
+      alert(validationError);
+      e.target.value = '';
+      return;
+    }
+
+    if (photoPreviewUrl && photoPreviewUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(photoPreviewUrl);
+    }
+
+    setSelectedPhotoFile(file);
+    setPhotoPreviewUrl(URL.createObjectURL(file));
+  };
+
+  const handleRemovePhoto = () => {
+    if (photoPreviewUrl && photoPreviewUrl.startsWith('blob:')) {
+      URL.revokeObjectURL(photoPreviewUrl);
+    }
+    setSelectedPhotoFile(null);
+    setPhotoUrl('');
+    setPhotoPreviewUrl('');
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -100,6 +169,15 @@ export const EventModal: React.FC<EventModalProps> = ({
     let finalLat = parseFloat(formLat);
     let finalLng = parseFloat(formLng);
 
+    let finalStreet = street.trim();
+    let finalStreetNumber = streetNumber.trim();
+    let finalComplement = complement.trim();
+    let finalNeighborhood = neighborhood.trim();
+    let finalCity = city.trim();
+    let finalState = stateName.trim();
+    let finalCountry = country.trim();
+    let finalPostalCode = postalCode.trim();
+
     if (isNaN(finalLat) || isNaN(finalLng)) {
       if (!municipality.trim()) {
         alert("Por favor, informe o município ou as coordenadas geográficas.");
@@ -107,29 +185,67 @@ export const EventModal: React.FC<EventModalProps> = ({
       }
       setIsSaving(true);
       const coords = await geocodeMunicipality(municipality);
-      setIsSaving(false);
-
       if (coords) {
         finalLat = coords.lat;
         finalLng = coords.lng;
+        if (!finalCity && !finalStreet) {
+          const details = await fetchLocationDetails(finalLat, finalLng);
+          finalStreet = finalStreet || details.street;
+          finalStreetNumber = finalStreetNumber || details.street_number;
+          finalNeighborhood = finalNeighborhood || details.neighborhood;
+          finalCity = finalCity || details.city || municipality.split('-')[0].trim();
+          finalState = finalState || details.state;
+          finalCountry = finalCountry || details.country;
+          finalPostalCode = finalPostalCode || details.postal_code;
+        }
       } else {
+        setIsSaving(false);
         alert("Não foi possível encontrar o município no mapa. Tente digitar o nome completo ou insira as coordenadas.");
         return;
       }
+      setIsSaving(false);
     }
 
-    onSave({
-      id: uuidv4(),
-      event_type_id: typeId,
-      severity,
-      status,
-      date,
-      time,
-      observation,
-      municipality,
-      lat: finalLat,
-      lng: finalLng
-    });
+    setIsSaving(true);
+    try {
+      const eventId = initialEvent ? initialEvent.id : uuidv4();
+      let finalPhotoUrl: string | null = photoUrl.trim() || null;
+
+      if (selectedPhotoFile) {
+        try {
+          finalPhotoUrl = await uploadEventPhoto(selectedPhotoFile, eventId);
+        } catch (uploadErr: any) {
+          console.error('Error uploading event photo:', uploadErr);
+          alert('Erro ao enviar a foto do evento: ' + (uploadErr?.message || 'Verifique a configuração do Storage no Supabase.'));
+          return;
+        }
+      }
+
+      await onSave({
+        id: eventId,
+        user_id: initialEvent?.user_id,
+        event_type_id: typeId,
+        severity,
+        status,
+        date,
+        time,
+        observation,
+        municipality,
+        street: finalStreet,
+        street_number: finalStreetNumber,
+        complement: finalComplement,
+        neighborhood: finalNeighborhood,
+        city: finalCity,
+        state: finalState,
+        country: finalCountry,
+        postal_code: finalPostalCode,
+        photo_url: finalPhotoUrl,
+        lat: finalLat,
+        lng: finalLng
+      });
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const handleAddType = () => {
@@ -168,7 +284,7 @@ export const EventModal: React.FC<EventModalProps> = ({
         ) : (
           <form onSubmit={handleSave}>
             <div className="modal-header">
-              <h2>Registrar Evento Crítico</h2>
+              <h2>{isEditMode ? 'Editar Evento Crítico' : 'Registrar Evento Crítico'}</h2>
               <button type="button" className="close-btn" onClick={onClose}>
                 <X size={20} />
               </button>
@@ -240,16 +356,28 @@ export const EventModal: React.FC<EventModalProps> = ({
 
               <div className="form-group">
                 <label>Status</label>
-                <input
-                  type="text"
-                  value={status}
-                  disabled
-                  style={{
-                    backgroundColor: '#f1f5f9',
-                    cursor: 'not-allowed',
-                    color: 'var(--text-secondary)'
-                  }}
-                />
+                {canEditStatus ? (
+                  <select
+                    value={status}
+                    onChange={(e) => setStatus(e.target.value as EventStatus)}
+                    required
+                  >
+                    <option value="Aberto">Aberto</option>
+                    <option value="Em Atendimento">Em Atendimento</option>
+                    <option value="Resolvido">Resolvido</option>
+                  </select>
+                ) : (
+                  <input
+                    type="text"
+                    value={status}
+                    disabled
+                    style={{
+                      backgroundColor: '#f1f5f9',
+                      cursor: 'not-allowed',
+                      color: 'var(--text-secondary)'
+                    }}
+                  />
+                )}
               </div>
 
               <div className="date-time-row">
@@ -288,6 +416,112 @@ export const EventModal: React.FC<EventModalProps> = ({
               </div>
 
               <div className="date-time-row">
+                <div className="form-group" style={{ flex: 2 }}>
+                  <label>Logradouro</label>
+                  <input
+                    type="text"
+                    value={street}
+                    onChange={(e) => setStreet(e.target.value)}
+                    disabled={!canEditAddress}
+                    placeholder={isLoadingMunicipality ? "Buscando..." : "Ex: Av. 9 de Julho"}
+                    className={isLoadingMunicipality ? "loading-pulse" : ""}
+                    style={!canEditAddress ? { backgroundColor: '#f1f5f9', cursor: 'not-allowed', color: 'var(--text-secondary)' } : {}}
+                  />
+                </div>
+                <div className="form-group" style={{ flex: 1 }}>
+                  <label>Número</label>
+                  <input
+                    type="text"
+                    value={streetNumber}
+                    onChange={(e) => setStreetNumber(e.target.value)}
+                    disabled={!canEditAddress}
+                    placeholder="Ex: 158"
+                    style={!canEditAddress ? { backgroundColor: '#f1f5f9', cursor: 'not-allowed', color: 'var(--text-secondary)' } : {}}
+                  />
+                </div>
+              </div>
+
+              <div className="date-time-row">
+                <div className="form-group" style={{ flex: 1 }}>
+                  <label>Complemento</label>
+                  <input
+                    type="text"
+                    value={complement}
+                    onChange={(e) => setComplement(e.target.value)}
+                    disabled={!canEditAddress}
+                    placeholder="Ex: Apto 110"
+                    style={!canEditAddress ? { backgroundColor: '#f1f5f9', cursor: 'not-allowed', color: 'var(--text-secondary)' } : {}}
+                  />
+                </div>
+                <div className="form-group" style={{ flex: 1 }}>
+                  <label>Bairro</label>
+                  <input
+                    type="text"
+                    value={neighborhood}
+                    onChange={(e) => setNeighborhood(e.target.value)}
+                    disabled={!canEditAddress}
+                    placeholder={isLoadingMunicipality ? "Buscando..." : "Ex: Centro"}
+                    className={isLoadingMunicipality ? "loading-pulse" : ""}
+                    style={!canEditAddress ? { backgroundColor: '#f1f5f9', cursor: 'not-allowed', color: 'var(--text-secondary)' } : {}}
+                  />
+                </div>
+              </div>
+
+              <div className="date-time-row">
+                <div className="form-group" style={{ flex: 1 }}>
+                  <label>Cidade</label>
+                  <input
+                    type="text"
+                    value={city}
+                    onChange={(e) => setCity(e.target.value)}
+                    disabled={!canEditAddress}
+                    placeholder={isLoadingMunicipality ? "Buscando..." : "Ex: Ribeirão Preto"}
+                    className={isLoadingMunicipality ? "loading-pulse" : ""}
+                    style={!canEditAddress ? { backgroundColor: '#f1f5f9', cursor: 'not-allowed', color: 'var(--text-secondary)' } : {}}
+                  />
+                </div>
+                <div className="form-group" style={{ flex: 1 }}>
+                  <label>Estado</label>
+                  <input
+                    type="text"
+                    value={stateName}
+                    onChange={(e) => setStateName(e.target.value)}
+                    disabled={!canEditAddress}
+                    placeholder={isLoadingMunicipality ? "Buscando..." : "Ex: São Paulo"}
+                    className={isLoadingMunicipality ? "loading-pulse" : ""}
+                    style={!canEditAddress ? { backgroundColor: '#f1f5f9', cursor: 'not-allowed', color: 'var(--text-secondary)' } : {}}
+                  />
+                </div>
+              </div>
+
+              <div className="date-time-row">
+                <div className="form-group" style={{ flex: 1 }}>
+                  <label>CEP</label>
+                  <input
+                    type="text"
+                    value={postalCode}
+                    onChange={(e) => setPostalCode(e.target.value)}
+                    disabled={!canEditAddress}
+                    placeholder={isLoadingMunicipality ? "Buscando..." : "Ex: 14010-200"}
+                    className={isLoadingMunicipality ? "loading-pulse" : ""}
+                    style={!canEditAddress ? { backgroundColor: '#f1f5f9', cursor: 'not-allowed', color: 'var(--text-secondary)' } : {}}
+                  />
+                </div>
+                <div className="form-group" style={{ flex: 1 }}>
+                  <label>País</label>
+                  <input
+                    type="text"
+                    value={country}
+                    onChange={(e) => setCountry(e.target.value)}
+                    disabled={!canEditAddress}
+                    placeholder={isLoadingMunicipality ? "Buscando..." : "Ex: Brasil"}
+                    className={isLoadingMunicipality ? "loading-pulse" : ""}
+                    style={!canEditAddress ? { backgroundColor: '#f1f5f9', cursor: 'not-allowed', color: 'var(--text-secondary)' } : {}}
+                  />
+                </div>
+              </div>
+
+              <div className="date-time-row">
                 <div className="form-group" style={{ flex: 1 }}>
                   <label>Latitude</label>
                   <input
@@ -319,12 +553,62 @@ export const EventModal: React.FC<EventModalProps> = ({
                   placeholder="Detalhes adicionais do evento..."
                 />
               </div>
+
+              <div className="form-group">
+                <label style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                  <Camera size={15} />
+                  Foto do Evento
+                </label>
+                {canEditPhoto && (
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={handlePhotoChange}
+                    style={{ padding: '6px', cursor: 'pointer' }}
+                  />
+                )}
+                {photoPreviewUrl && (
+                  <div style={{ marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    <a
+                      href={photoPreviewUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title="Clique para abrir a foto em nova aba"
+                      style={{ display: 'block', width: '100%' }}
+                    >
+                      <img
+                        src={photoPreviewUrl}
+                        alt="Pré-visualização da foto do evento"
+                        style={{
+                          width: '100%',
+                          maxHeight: '160px',
+                          objectFit: 'cover',
+                          borderRadius: '6px',
+                          border: '1px solid var(--border-color)',
+                          display: 'block',
+                          cursor: 'zoom-in'
+                        }}
+                      />
+                    </a>
+                    {canEditPhoto && (
+                      <button
+                        type="button"
+                        className="btn-outline"
+                        onClick={handleRemovePhoto}
+                        style={{ alignSelf: 'flex-start', padding: '4px 10px', fontSize: '0.78rem', color: '#ef4444', borderColor: '#fecaca' }}
+                      >
+                        <Trash2 size={14} /> Remover foto
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
 
             <div className="modal-footer">
               <button type="button" className="btn-outline" onClick={onClose} disabled={isSaving}>Cancelar</button>
               <button type="submit" className="btn-primary" disabled={isSaving}>
-                {isSaving ? 'Buscando Localização...' : 'Salvar Evento'}
+                {isSaving ? 'Salvando...' : (isEditMode ? 'Salvar' : 'Salvar Evento')}
               </button>
             </div>
           </form>

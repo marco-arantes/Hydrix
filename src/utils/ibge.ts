@@ -1,20 +1,34 @@
+export interface IBGEUf {
+  id: number;
+  sigla: string;
+  nome: string;
+  regiao: {
+    nome: string;
+  };
+}
+
 export interface IBGEMunicipio {
   id: number;
   nome: string;
-  microrregiao: {
+  microrregiao?: {
     nome: string;
-    mesorregiao: {
+    mesorregiao?: {
       nome: string;
-      UF: {
-        id: number;
-        sigla: string;
-        nome: string;
-        regiao: {
-          nome: string;
-        };
-      };
-    };
-  };
+      UF?: IBGEUf;
+    } | null;
+  } | null;
+  'regiao-imediata'?: {
+    nome: string;
+    'regiao-intermediaria'?: {
+      nome: string;
+      UF?: IBGEUf;
+    } | null;
+  } | null;
+}
+
+export function getMunicipalityUf(m?: IBGEMunicipio | null): IBGEUf | null {
+  if (!m) return null;
+  return m.microrregiao?.mesorregiao?.UF ?? m['regiao-imediata']?.['regiao-intermediaria']?.UF ?? null;
 }
 
 export interface IBGEStats {
@@ -34,6 +48,24 @@ export interface IBGEStats {
 let cachedMunicipios: IBGEMunicipio[] | null = null;
 
 /**
+ * Retorna a lista em cache de todos os municípios do Brasil via API do IBGE.
+ */
+export async function getAllIbgeMunicipalities(): Promise<IBGEMunicipio[]> {
+  if (cachedMunicipios) return cachedMunicipios;
+  try {
+    const response = await fetch('https://servicodados.ibge.gov.br/api/v1/localidades/municipios');
+    if (!response.ok) {
+      throw new Error('Falha ao buscar dados do IBGE');
+    }
+    cachedMunicipios = await response.json();
+    return cachedMunicipios || [];
+  } catch (error) {
+    console.error('Erro ao buscar lista de municípios do IBGE:', error);
+    return [];
+  }
+}
+
+/**
  * Busca a lista de todos os municípios do Brasil no IBGE (apenas na primeira vez e faz cache)
  * e retorna os dados do município cujo nome corresponde ao parâmetro.
  */
@@ -41,20 +73,14 @@ export async function getIbgeDataByMunicipalityName(name: string): Promise<IBGEM
   if (!name) return null;
 
   try {
-    if (!cachedMunicipios) {
-      const response = await fetch('https://servicodados.ibge.gov.br/api/v1/localidades/municipios');
-      if (!response.ok) {
-        throw new Error('Falha ao buscar dados do IBGE');
-      }
-      cachedMunicipios = await response.json();
-    }
+    const municipios = await getAllIbgeMunicipalities();
 
     // Extrai apenas o nome da cidade caso venha no formato "Cidade - UF" ou "Cidade, Estado"
-    let cleanName = name.split('-')[0].split(',')[0].trim();
-    
-    // Procura o município (ignorando diferenças de maiúsculas/minúsculas)
+    const cleanName = name.split('-')[0].split(',')[0].trim();
+
+    // Procura o município (ignorando diferenças de maiúsculas/minúsculas e acentos)
     let normalizedSearch = cleanName.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-    
+
     // Remove prefixos comuns do Nominatim
     normalizedSearch = normalizedSearch
       .replace(/^municipio de /g, "")
@@ -62,34 +88,32 @@ export async function getIbgeDataByMunicipalityName(name: string): Promise<IBGEM
       .replace(/^regiao imediata de /g, "")
       .trim();
 
-    // 1. Tenta encontrar o município em SP primeiro (já que o projeto é na bacia do Pardo/SP)
-    let found = cachedMunicipios?.find(m => {
-      let normalizedName = m.nome.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-      normalizedName = normalizedName.replace(/^municipio de /g, "").trim();
-      return normalizedName === normalizedSearch && m.microrregiao.mesorregiao.UF.sigla === 'SP';
-    });
+    const normalizeMuni = (m: IBGEMunicipio) =>
+      m.nome.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/^municipio de /g, "").trim();
 
-    // 2. Se não encontrou em SP, tenta em qualquer estado
-    if (!found) {
-      found = cachedMunicipios?.find(m => {
-        let normalizedName = m.nome.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-        normalizedName = normalizedName.replace(/^municipio de /g, "").trim();
-        return normalizedName === normalizedSearch;
-      });
-    }
-
-    // 3. Se a string original continha o estado, podemos tentar usar isso para desempatar:
-    if (!found && (name.includes('-') || name.includes(','))) {
+    // 1. Se a string original contém estado ("Cidade - UF" ou "Cidade, UF"), prioriza correspondência exata com o estado
+    if (name.includes('-') || name.includes(',')) {
       const parts = name.split(/[-,]/);
       if (parts.length > 1) {
-        const stateStr = parts[1].trim().toLowerCase();
-        const foundWithState = cachedMunicipios?.find(m => {
-          let normalizedName = m.nome.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-          normalizedName = normalizedName.replace(/^municipio de /g, "").trim();
-          return normalizedName === normalizedSearch && m.microrregiao.mesorregiao.UF.sigla.toLowerCase() === stateStr;
+        const stateStr = parts[1].trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+        const foundWithState = municipios.find(m => {
+          const uf = getMunicipalityUf(m);
+          const ufSigla = (uf?.sigla || '').toLowerCase();
+          const ufNome = (uf?.nome || '').toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+          return normalizeMuni(m) === normalizedSearch && (ufSigla === stateStr || ufNome === stateStr);
         });
-        if (foundWithState) found = foundWithState;
+        if (foundWithState) return foundWithState;
       }
+    }
+
+    // 2. Tenta encontrar o município em SP primeiro (já que o projeto é na bacia do Pardo/SP)
+    let found = municipios.find(m =>
+      normalizeMuni(m) === normalizedSearch && getMunicipalityUf(m)?.sigla === 'SP'
+    );
+
+    // 3. Se não encontrou em SP, tenta em qualquer estado
+    if (!found) {
+      found = municipios.find(m => normalizeMuni(m) === normalizedSearch);
     }
 
     return found || null;
@@ -188,7 +212,8 @@ export async function getIbgeMunicipalityStats(id: number): Promise<IBGEStats> {
  */
 export function getIbgeCidadesUrl(municipio: IBGEMunicipio): string {
   // Exemplo: https://cidades.ibge.gov.br/brasil/sp/ribeirao-preto/panorama
-  return `https://cidades.ibge.gov.br/brasil/${municipio.microrregiao.mesorregiao.UF.sigla.toLowerCase()}/${municipio.id}/panorama`;
+  const ufSigla = (getMunicipalityUf(municipio)?.sigla || 'sp').toLowerCase();
+  return `https://cidades.ibge.gov.br/brasil/${ufSigla}/${municipio.id}/panorama`;
 }
 
 /**

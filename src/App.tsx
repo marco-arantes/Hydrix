@@ -4,7 +4,7 @@ import { RightSidebar } from './components/RightSidebar';
 import { MapArea } from './components/MapArea';
 import { EventModal } from './components/EventModal';
 import { useLocalStorage } from './hooks/useLocalStorage';
-import type { MarkerEvent, FilterState, UserProfile, EventSeverity, EventStatus } from './types';
+import type { MarkerEvent, FilterState, UserProfile } from './types';
 import { supabase } from './lib/supabase';
 import { Auth, UpdatePassword } from './components/Auth';
 import { AdminPanel } from './components/AdminPanel';
@@ -37,7 +37,7 @@ function App() {
     endDate: ''
   });
 
-  const [modalState, setModalState] = useState<{ isOpen: boolean, lat?: number, lng?: number } | null>(null);
+  const [modalState, setModalState] = useState<{ isOpen: boolean, lat?: number, lng?: number, eventToEdit?: MarkerEvent } | null>(null);
   const [showUgrhi4, setShowUgrhi4] = useLocalStorage<boolean>('show-ugrhi4', false);
   const [isInsertMode, setIsInsertMode] = useState<boolean>(false);
   const [selectedMunicipality, setSelectedMunicipality] = useState<string | null>(null);
@@ -58,6 +58,9 @@ function App() {
   const [isRecoveryMode, setIsRecoveryMode] = useState(false);
   const [showInstitucional, setShowInstitucional] = useState(false);
   const [showContato, setShowContato] = useState(false);
+  const [showLeftSidebar, setShowLeftSidebar] = useState(true);
+  const [showRightSidebar, setShowRightSidebar] = useState(true);
+  const [locateRequest, setLocateRequest] = useState<{ query: string; timestamp: number } | null>(null);
   
   // Locked City state for URL paths
   const [lockedCityPath, setLockedCityPath] = useState<string | null>(null);
@@ -164,7 +167,7 @@ function App() {
       // Fetch markers (events) with joined event_types
       const { data: eventsData, error: eventsError } = await supabase
         .from('events')
-        .select('id, event_type_id, severity, status, date, time, observation, municipality, lat, lng, user_id, event_types(name)');
+        .select('id, event_type_id, severity, status, date, time, observation, municipality, street, street_number, complement, neighborhood, city, state, country, postal_code, photo_url, lat, lng, user_id, event_types(name)');
 
       if (eventsError) {
         console.error('Error fetching events:', eventsError);
@@ -187,11 +190,34 @@ function App() {
     setModalState({ isOpen: true, lat, lng });
   };
 
-  const handleSaveEvent = async (newEvent: MarkerEvent) => {
+  const handleEditMarker = (marker: MarkerEvent) => {
+    setModalState({ isOpen: true, eventToEdit: marker });
+  };
+
+  const handleSaveEvent = async (eventData: MarkerEvent) => {
     if (!session) return;
 
     // Strip old/display properties to avoid schema errors from cached clients
-    const { event_type_name, type, ...rest } = newEvent as any;
+    const { event_type_name, type, ...rest } = eventData as any;
+    const typeObj = availableTypes.find(t => t.id === rest.event_type_id);
+
+    if (modalState?.eventToEdit) {
+      const { id, user_id, ...updateFields } = rest;
+      const { error } = await supabase
+        .from('events')
+        .update(updateFields)
+        .eq('id', id);
+
+      if (error) {
+        console.error('Error updating event:', error);
+        alert('Erro ao atualizar evento: ' + (error.message || JSON.stringify(error)));
+        return;
+      }
+
+      setMarkers(prev => prev.map(m => m.id === id ? { ...m, ...updateFields, event_type_name: typeObj?.name } : m));
+      setModalState(null);
+      return;
+    }
 
     // Insert into Supabase
     const eventToSave = { ...rest, user_id: session.user.id };
@@ -205,7 +231,6 @@ function App() {
       return;
     }
 
-    const typeObj = availableTypes.find(t => t.id === eventToSave.event_type_id);
     setMarkers([...markers, { ...eventToSave, event_type_name: typeObj?.name }]);
     setModalState(null);
   };
@@ -245,36 +270,6 @@ function App() {
     }
 
     setMarkers(markers.filter(marker => marker.id !== id));
-  };
-
-  const handleUpdateSeverity = async (id: string, severity: EventSeverity) => {
-    const { error } = await supabase
-      .from('events')
-      .update({ severity })
-      .eq('id', id);
-
-    if (error) {
-      console.error('Error updating event severity:', error);
-      alert('Erro ao atualizar gravidade do evento: ' + (error.message || JSON.stringify(error)));
-      return;
-    }
-
-    setMarkers(prev => prev.map(m => m.id === id ? { ...m, severity } : m));
-  };
-
-  const handleUpdateStatus = async (id: string, status: EventStatus) => {
-    const { error } = await supabase
-      .from('events')
-      .update({ status })
-      .eq('id', id);
-
-    if (error) {
-      console.error('Error updating event status:', error);
-      alert('Erro ao atualizar status do evento: ' + (error.message || JSON.stringify(error)));
-      return;
-    }
-
-    setMarkers(prev => prev.map(m => m.id === id ? { ...m, status } : m));
   };
 
   // Filter markers based on sidebar state
@@ -348,9 +343,18 @@ function App() {
       'Gravidade': m.severity || 'Baixa',
       'Status': m.status || 'Aberto',
       'Município': m.municipality,
+      'Logradouro': m.street || '',
+      'Número': m.street_number || '',
+      'Complemento': m.complement || '',
+      'Bairro': m.neighborhood || '',
+      'Cidade': m.city || '',
+      'Estado': m.state || '',
+      'País': m.country || '',
+      'CEP': m.postal_code || '',
       'Data': formatDate(m.date),
       'Hora': m.time,
       'Observação': m.observation,
+      'Foto (URL)': m.photo_url || '',
       'Latitude': m.lat,
       'Longitude': m.lng,
       'Usuário Nome': m.user_id ? (profileMap.get(m.user_id) || 'Desconhecido') : ''
@@ -368,8 +372,7 @@ function App() {
   };
 
   const canDelete = profile?.role === 'ADMIN' || profile?.role === 'GESTOR';
-  const canEditSeverity = profile?.role && profile.role !== 'CIDADÃO';
-  const canEditStatus = profile?.role === 'ADMIN' || profile?.role === 'GESTOR';
+  const canEditEvent = profile?.role === 'ADMIN' || profile?.role === 'GESTOR';
 
   return (
     <div className="app-wrapper" style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100vh' }}>
@@ -403,46 +406,49 @@ function App() {
 
         {session && !isRecoveryMode ? (
           <>
-            <Sidebar
-              filter={filter}
-              setFilter={setFilter}
-              markers={markers}
-              availableTypes={availableTypes}
-              showUgrhi4={showUgrhi4}
-              setShowUgrhi4={setShowUgrhi4}
-              isInsertMode={isInsertMode}
-              setIsInsertMode={setIsInsertMode}
-              selectedMunicipality={selectedMunicipality}
-              setSelectedMunicipality={setSelectedMunicipality}
-              mapLayer={mapLayer}
-              setMapLayer={setMapLayer}
-              showBiomas={showBiomas}
-              setShowBiomas={setShowBiomas}
-              showVegetation={showVegetation}
-              setShowVegetation={setShowVegetation}
-              showBaciasIbge={showBaciasIbge}
-              setShowBaciasIbge={setShowBaciasIbge}
-              showMeso={showMeso}
-              setShowMeso={setShowMeso}
-              baciaHeatmap={baciaHeatmap}
-              setBaciaHeatmap={setBaciaHeatmap}
-              activeBacias={activeBacias}
-              setActiveBacias={setActiveBacias}
-              userRole={profile?.role}
-              userMunicipality={profile?.municipality}
-              canExport={canDelete}
-              onExport={handleExport}
-              onShowInstitucional={() => setShowInstitucional(true)}
-              onShowContato={() => setShowContato(true)}
-            />
+            {showLeftSidebar && (
+              <Sidebar
+                filter={filter}
+                setFilter={setFilter}
+                markers={markers}
+                availableTypes={availableTypes}
+                showUgrhi4={showUgrhi4}
+                setShowUgrhi4={setShowUgrhi4}
+                isInsertMode={isInsertMode}
+                setIsInsertMode={setIsInsertMode}
+                selectedMunicipality={selectedMunicipality}
+                setSelectedMunicipality={setSelectedMunicipality}
+                mapLayer={mapLayer}
+                setMapLayer={setMapLayer}
+                showBiomas={showBiomas}
+                setShowBiomas={setShowBiomas}
+                showVegetation={showVegetation}
+                setShowVegetation={setShowVegetation}
+                showBaciasIbge={showBaciasIbge}
+                setShowBaciasIbge={setShowBaciasIbge}
+                showMeso={showMeso}
+                setShowMeso={setShowMeso}
+                baciaHeatmap={baciaHeatmap}
+                setBaciaHeatmap={setBaciaHeatmap}
+                activeBacias={activeBacias}
+                setActiveBacias={setActiveBacias}
+                userRole={profile?.role}
+                userMunicipality={profile?.municipality}
+                canExport={canDelete}
+                onExport={handleExport}
+                onShowInstitucional={() => setShowInstitucional(true)}
+                onShowContato={() => setShowContato(true)}
+                onCollapse={() => setShowLeftSidebar(false)}
+                onLocateMunicipality={(query) => setLocateRequest({ query, timestamp: Date.now() })}
+              />
+            )}
 
             <MapArea
               markers={filteredMarkers}
               availableTypes={availableTypes}
               onMapClick={handleMapClick}
+              onEditMarker={canEditEvent ? handleEditMarker : undefined}
               onDeleteMarker={canDelete ? handleDeleteMarker : undefined}
-              onUpdateSeverity={canEditSeverity ? handleUpdateSeverity : undefined}
-              onUpdateStatus={canEditStatus ? handleUpdateStatus : undefined}
               showUgrhi4={showUgrhi4}
               isInsertMode={isInsertMode}
               selectedMunicipality={selectedMunicipality}
@@ -455,11 +461,24 @@ function App() {
               baciaHeatmap={baciaHeatmap}
               activeBacias={activeBacias}
               lockedCityPath={lockedCityPath}
+              showLeftSidebar={showLeftSidebar}
+              onShowLeftSidebar={() => setShowLeftSidebar(true)}
+              showRightSidebar={showRightSidebar}
+              onShowRightSidebar={() => setShowRightSidebar(true)}
+              selectedEventType={filter.eventType}
+              onSelectEventType={(eventType) => setFilter(prev => ({ ...prev, eventType }))}
+              locateRequest={locateRequest}
             />
 
-            <div className="desktop-right-sidebar">
-              <RightSidebar selectedMunicipality={selectedMunicipality} markers={markers} />
-            </div>
+            {showRightSidebar && (
+              <div className="desktop-right-sidebar">
+                <RightSidebar
+                  selectedMunicipality={selectedMunicipality}
+                  markers={markers}
+                  onCollapse={() => setShowRightSidebar(false)}
+                />
+              </div>
+            )}
           </>
         ) : isRecoveryMode ? (
           <UpdatePassword onComplete={() => setIsRecoveryMode(false)} />
@@ -471,11 +490,13 @@ function App() {
           <EventModal
             lat={modalState.lat}
             lng={modalState.lng}
+            initialEvent={modalState.eventToEdit}
             onClose={() => setModalState(null)}
             onSave={handleSaveEvent}
             availableTypes={availableTypes}
             onAddType={handleAddType}
             userMunicipality={profile?.role === 'CIDADÃO' ? profile?.municipality : undefined}
+            userRole={profile?.role}
           />
         )}
 

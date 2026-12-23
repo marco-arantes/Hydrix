@@ -1,12 +1,46 @@
-const reverseGeocodeCache = new Map<string, Promise<string>>();
+export interface LocationDetails {
+  municipality: string;
+  street: string;
+  street_number: string;
+  complement: string;
+  neighborhood: string;
+  city: string;
+  state: string;
+  country: string;
+  postal_code: string;
+}
 
-export async function fetchMunicipality(lat: number, lng: number): Promise<string> {
+const EMPTY_LOCATION: LocationDetails = {
+  municipality: '',
+  street: '',
+  street_number: '',
+  complement: '',
+  neighborhood: '',
+  city: '',
+  state: '',
+  country: '',
+  postal_code: ''
+};
+
+const locationDetailsCache = new Map<string, Promise<LocationDetails>>();
+
+function cleanCityName(city?: string): string {
+  if (!city) return '';
+  return city
+    .replace(/^Município de /i, "")
+    .replace(/^Cidade de /i, "")
+    .replace(/^Região Imediata de /i, "")
+    .split(' - ')[0]
+    .trim();
+}
+
+export async function fetchLocationDetails(lat: number, lng: number): Promise<LocationDetails> {
   const cacheKey = `${lat.toFixed(5)},${lng.toFixed(5)}`;
-  if (reverseGeocodeCache.has(cacheKey)) {
-    return reverseGeocodeCache.get(cacheKey)!;
+  if (locationDetailsCache.has(cacheKey)) {
+    return locationDetailsCache.get(cacheKey)!;
   }
 
-  const promise = (async () => {
+  const promise = (async (): Promise<LocationDetails> => {
     // 1. Tentar Photon (Komoot / OpenStreetMap geocoder aberto e de alta disponibilidade sem bloqueio 429)
     try {
       const photonUrl = `https://photon.komoot.io/reverse?lat=${lat}&lon=${lng}`;
@@ -15,13 +49,32 @@ export async function fetchMunicipality(lat: number, lng: number): Promise<strin
         const data = await response.json();
         if (data && data.features && data.features.length > 0) {
           const props = data.features[0].properties;
-          let city = props.city || props.town || props.village || props.municipality || props.county || props.name;
-          if (city) {
-            city = city.replace(/^Município de /i, "")
-              .replace(/^Cidade de /i, "")
-              .replace(/^Região Imediata de /i, "")
-              .trim();
-            return city;
+          const city = cleanCityName(
+            props.city || props.town || props.village || props.municipality || props.county || props.name
+          );
+          const state = (props.state || '').trim();
+          const country = (props.country || '').trim();
+          const rawName = (props.name || '').trim();
+          const street = (props.street || '').trim() || (
+            rawName && rawName !== city && rawName !== state && rawName !== country ? rawName : ''
+          );
+          const street_number = (props.housenumber || '').trim();
+          const rawNeighborhood = (props.district || props.locality || '').trim();
+          const neighborhood = rawNeighborhood && rawNeighborhood !== city ? rawNeighborhood : '';
+          const postal_code = (props.postcode || '').trim();
+
+          if (city || street || state || country || postal_code) {
+            return {
+              municipality: city,
+              street,
+              street_number,
+              complement: '',
+              neighborhood,
+              city,
+              state,
+              country,
+              postal_code
+            };
           }
         }
       }
@@ -43,27 +96,48 @@ export async function fetchMunicipality(lat: number, lng: number): Promise<strin
         const data = await response.json();
         const address = data.address;
         if (address) {
-          let city = address.city || address.town || address.village || address.municipality || address.county;
-          if (city) {
-            city = city.replace(/^Município de /i, "")
-              .replace(/^Cidade de /i, "")
-              .replace(/^Região Imediata de /i, "")
-              .trim();
-            return city;
-          }
+          const city = cleanCityName(
+            address.city || address.town || address.village || address.municipality || address.county
+          );
+          const street = (
+            address.road || address.pedestrian || address.footway || address.residential || address.highway || ''
+          ).trim();
+          const street_number = (address.house_number || '').trim();
+          const rawNeighborhood = (address.suburb || address.neighbourhood || address.quarter || '').trim();
+          const neighborhood = rawNeighborhood && rawNeighborhood !== city ? rawNeighborhood : '';
+          const state = (address.state || '').trim();
+          const country = (address.country || '').trim();
+          const postal_code = (address.postcode || '').trim();
+
+          return {
+            municipality: city,
+            street,
+            street_number,
+            complement: '',
+            neighborhood,
+            city,
+            state,
+            country,
+            postal_code
+          };
         }
       }
     } catch (error) {
-      console.error('Error fetching municipality via Nominatim:', error);
+      console.error('Error fetching location details via Nominatim:', error);
     }
 
-    return '';
+    return { ...EMPTY_LOCATION };
   })().finally(() => {
-    setTimeout(() => reverseGeocodeCache.delete(cacheKey), 5000);
+    setTimeout(() => locationDetailsCache.delete(cacheKey), 5000);
   });
 
-  reverseGeocodeCache.set(cacheKey, promise);
+  locationDetailsCache.set(cacheKey, promise);
   return promise;
+}
+
+export async function fetchMunicipality(lat: number, lng: number): Promise<string> {
+  const details = await fetchLocationDetails(lat, lng);
+  return details.municipality;
 }
 
 export async function geocodeMunicipality(municipality: string): Promise<{ lat: number, lng: number } | null> {
